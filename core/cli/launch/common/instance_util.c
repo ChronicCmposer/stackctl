@@ -415,6 +415,66 @@ int instance_tool_available(const char *name) {
     return 0;
 }
 
+int instance_identity_readable(const char *path) {
+    struct stat info;
+
+    if (path == NULL || path[0] == '\0') {
+        return 0;
+    }
+    if (stat(path, &info) != 0 || !S_ISREG(info.st_mode)) {
+        return 0;
+    }
+    return access(path, R_OK) == 0;
+}
+
+int instance_ssh_prerequisites(const instance_config *cfg,
+                               int (*tool_available)(const char *),
+                               int require_scp, int require_keyscan,
+                               char *reason, size_t cap) {
+    if (reason != NULL && cap > 0) {
+        reason[0] = '\0';
+    }
+    if (cfg == NULL) {
+        if (reason != NULL && cap > 0) {
+            snprintf(reason, cap, "no project configuration");
+        }
+        return EINVAL;
+    }
+    if (!instance_identity_readable(cfg->ssh_identity)) {
+        if (reason != NULL && cap > 0) {
+            snprintf(reason, cap,
+                     "SSH_IDENTITY is missing or unreadable: %s",
+                     cfg->ssh_identity);
+        }
+        return EACCES;
+    }
+    if (tool_available != NULL) {
+        if (!tool_available("ssh")) {
+            if (reason != NULL && cap > 0) {
+                snprintf(reason, cap,
+                         "ssh not found on PATH; install the OpenSSH client");
+            }
+            return ENOENT;
+        }
+        if (require_scp && !tool_available("scp")) {
+            if (reason != NULL && cap > 0) {
+                snprintf(reason, cap,
+                         "scp not found on PATH; install the OpenSSH client");
+            }
+            return ENOENT;
+        }
+        if (require_keyscan && !tool_available("ssh-keyscan")) {
+            if (reason != NULL && cap > 0) {
+                snprintf(reason, cap,
+                         "ssh-keyscan not found on PATH; install the OpenSSH "
+                         "client tools (host-key pinning requires it)");
+            }
+            return ENOENT;
+        }
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Arch and instance type                                                    */
 /* ------------------------------------------------------------------------- */

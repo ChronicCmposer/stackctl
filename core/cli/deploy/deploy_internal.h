@@ -27,6 +27,21 @@ extern "C" {
 #endif
 
 typedef struct deploy_ops {
+    /*
+     * Local tool/repository preflight: resolve git when `require_git`, resolve
+     * the configured BAZEL_COMMAND when `require_bazel`, and confirm the repo
+     * root is a Git work tree. Returns 0 or CLI_EXIT_USAGE.
+     */
+    int (*preflight_local)(void *ud, const char *repo_root,
+                           const char *bazel_command, int require_git,
+                           int require_bazel);
+    /*
+     * Prove the local publish path before a first-deploy bootstrap: enumerate
+     * the release artifacts and confirm each is present and readable. Returns
+     * 0 or a usage/freshness exit code.
+     */
+    int (*preflight_publish)(void *ud, const char *repo_root,
+                             const char *targets);
     /* Provenance: fills `tag` on success; returns 0, CLI_EXIT_USAGE (ambiguous)
      * or CLI_EXIT_VERIFY (missing/remote/annotated/dirty). */
     int (*git_provenance)(void *ud, const char *repo_root, int allow_dirty,
@@ -158,6 +173,13 @@ size_t deploy_prune_mark(deploy_release_entry *entries, size_t count,
 /* Maximum candidates cheap-verified per prune run (F7). */
 #define DEPLOY_PRUNE_VERIFY_CAP 20
 
+/*
+ * publish_release() returns this (not an errno) when the local release
+ * enumeration or artifact read fails. publish_and_verify() maps it to a local
+ * freshness/usage exit class rather than CLI_EXIT_AWS.
+ */
+#define DEPLOY_PUBLISH_LOCAL_ERROR 2001
+
 /* Outcome counters for deploy_prune_verify(). */
 typedef struct deploy_prune_result {
     size_t candidates;         /* marked candidates considered */
@@ -263,6 +285,17 @@ int deploy_prod_freshness_for_test(const char *repo_root, const char *bazel,
  * the real `bazel cquery --output=files` invocation. */
 int deploy_prod_cquery_files_for_test(const char *repo_root, const char *bazel,
                                       const char *targets, char **paths_out);
+
+/* Test-only: run the production publish preflight and then take its cached
+ * artifact list through the publish reuse path, proving cquery runs once. */
+int deploy_prod_publish_paths_after_preflight_for_test(
+    const char *repo_root, const char *bazel, const char *targets,
+    char **paths_out);
+
+/* Test-only: the production publish preflight, driving the real cquery. */
+int deploy_prod_preflight_publish_for_test(const char *repo_root,
+                                           const char *bazel,
+                                           const char *targets, FILE *err);
 
 /* Test-only: drive the production publish path (partial-prefix wipe, sidecar +
  * object PUTs, manifest PUT) with an injected S3 client and diagnostics

@@ -1107,6 +1107,35 @@ static void test_missing_bazel_is_exit1(void) {
     free_runtime(&rt);
 }
 
+static void test_directory_bazel_command_is_exit1(void) {
+    instance_runtime rt;
+    instance_services svc;
+    status_options opts = {0};
+    char repo[] = "/tmp/stackctl-status-bazeldir-XXXXXX";
+    char marker[300];
+    FILE *file;
+    int rc;
+
+    reset_all();
+    CHECK(mkdtemp(repo) != NULL, "temp repo root for directory bazel");
+    snprintf(marker, sizeof marker, "%s/MODULE.bazel", repo);
+    file = fopen(marker, "w");
+    if (file != NULL) {
+        fclose(file);
+    }
+    opts.config_dir = repo;
+    opts.bazel_command = "/tmp";
+    make_runtime(&rt, &svc, 1);
+
+    rc = status_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_USAGE,
+          "a directory named as explicit BAZEL_COMMAND is rejected");
+    free_runtime(&rt);
+    unlink(marker);
+    rmdir(repo);
+}
+
 static void test_missing_repo_root_is_exit1(void) {
     instance_runtime rt;
     instance_services svc;
@@ -1124,6 +1153,93 @@ static void test_missing_repo_root_is_exit1(void) {
     CHECK(rc == CLI_EXIT_USAGE, "unresolvable repo root is exit 1");
     free_runtime(&rt);
     rmdir(dir);
+}
+
+static void recreate_tool(const char *name) {
+    char file[300];
+    FILE *f;
+
+    snprintf(file, sizeof file, "%s/%s", path_dir, name);
+    f = fopen(file, "w");
+    if (f != NULL) {
+        fputs("#!/bin/sh\n", f);
+        fclose(f);
+        chmod(file, 0700);
+    }
+}
+
+static void test_missing_identity_is_exit1(void) {
+    instance_runtime rt;
+    instance_services svc;
+    status_options opts = {0};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc, 1);
+    snprintf(rt.cfg.ssh_identity, sizeof rt.cfg.ssh_identity, "%s",
+             "/tmp/stackctl-missing-identity-xyz");
+    rc = status_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_USAGE, "unreadable SSH_IDENTITY is exit 1");
+    CHECK(stream_contains(rt.err, "SSH_IDENTITY"),
+          "status diagnostic names SSH_IDENTITY");
+    free_runtime(&rt);
+}
+
+static void test_directory_identity_is_exit1(void) {
+    instance_runtime rt;
+    instance_services svc;
+    status_options opts = {0};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc, 1);
+    snprintf(rt.cfg.ssh_identity, sizeof rt.cfg.ssh_identity, "%s", "/tmp");
+    rc = status_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_USAGE, "directory SSH_IDENTITY is rejected");
+    free_runtime(&rt);
+}
+
+static void test_missing_ssh_is_exit1(void) {
+    instance_runtime rt;
+    instance_services svc;
+    status_options opts = {0};
+    char file[300];
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc, 1);
+    snprintf(file, sizeof file, "%s/ssh", path_dir);
+    CHECK(unlink(file) == 0, "ssh removed from the fake PATH");
+    rc = status_execute(&rt, &opts);
+    recreate_tool("ssh");
+
+    CHECK(rc == CLI_EXIT_USAGE, "missing ssh is exit 1");
+    CHECK(stream_contains(rt.err, "ssh not found"),
+          "status diagnostic names the missing ssh client");
+    free_runtime(&rt);
+}
+
+static void test_missing_keyscan_is_exit1(void) {
+    instance_runtime rt;
+    instance_services svc;
+    status_options opts = {0};
+    char file[300];
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc, 1);
+    snprintf(file, sizeof file, "%s/ssh-keyscan", path_dir);
+    CHECK(unlink(file) == 0, "ssh-keyscan removed from the fake PATH");
+    rc = status_execute(&rt, &opts);
+    recreate_tool("ssh-keyscan");
+
+    CHECK(rc == CLI_EXIT_USAGE,
+          "missing ssh-keyscan is a fatal launch-blocking failure in status");
+    CHECK(stream_contains(rt.err, "ssh-keyscan"),
+          "status diagnostic names ssh-keyscan");
+    free_runtime(&rt);
 }
 
 int main(void) {
@@ -1153,7 +1269,12 @@ int main(void) {
     test_multi_writer_old_nonces_are_quiet();
     test_bazel_preflight_reports();
     test_missing_bazel_is_exit1();
+    test_directory_bazel_command_is_exit1();
     test_missing_repo_root_is_exit1();
+    test_missing_identity_is_exit1();
+    test_directory_identity_is_exit1();
+    test_missing_ssh_is_exit1();
+    test_missing_keyscan_is_exit1();
 
     cleanup_fake_path();
     if (failures != 0) {

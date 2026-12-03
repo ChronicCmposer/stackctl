@@ -266,8 +266,21 @@ static int terminate_and_wait(instance_runtime *rt, const char *const *ids,
  */
 static void ssh_hint(instance_runtime *rt) {
     instance_err(rt,
-                 "stackctl: check that OPERATOR_CIDR covers this machine and "
-                 "that the security group's SSH rule allows it\n");
+                 "stackctl: if this is a transport failure, check that "
+                 "OPERATOR_CIDR covers this machine and that the security "
+                 "group's SSH rule allows it; also confirm SSH_IDENTITY is "
+                 "readable and accepted by the instance\n");
+}
+
+/*
+ * Authentication/key rejection reached the server but was refused locally:
+ * lead with the key diagnostic, never with the network-path hint.
+ */
+static void ssh_auth_hint(instance_runtime *rt) {
+    instance_err(rt,
+                 "stackctl: the SSH server rejected authentication; verify "
+                 "SSH_IDENTITY is the correct key for this instance, is mode "
+                 "0600, is not revoked, and matches the configured SSH user\n");
 }
 
 /*
@@ -695,8 +708,9 @@ static int build_setup_script(char *out, size_t cap, const char *stage_dir,
                          ") >\"$d/setup.log\" 2>&1\n"
                          "    rc=$?\n"
                          "  fi\nfi\n"
-                         /* Surface the entrypoint's tail on the operator's
-                          * stderr (the ssh child inherits it). */
+                         /* Surface the entrypoint's tail on the remote
+                          * command's stderr; sshc_exec pipes that stream and
+                          * tees every byte to the operator's stderr. */
                          "if [ -f \"$d/setup.log\" ]; then\n"
                          "  tail -n 150 \"$d/setup.log\" >&2\n"
                          "fi\n"
@@ -873,6 +887,19 @@ static int deliver_ddns_password(instance_runtime *rt, const char *ip,
     rc = rt->svc.scp_exec(argv, timeout_sec, NULL, &remote_rc);
     sshc_argv_free(argv);
     (void)unlink(local_tmp);
+    if (rc == ENOENT || rc == ENOEXEC || rc == EACCES) {
+        return instance_fail(rt, CLI_EXIT_USAGE,
+                             "cannot execute scp to deliver the DDNS password "
+                             "(%s); install the OpenSSH client",
+                             strerror(rc));
+    }
+    if (rc == SSHC_EAUTH) {
+        (void)instance_fail(rt, CLI_EXIT_SSH,
+                            "SSH authentication rejected delivering the DDNS "
+                            "password");
+        ssh_auth_hint(rt);
+        return CLI_EXIT_SSH;
+    }
     if (rc == ENOTCONN) {
         (void)instance_fail(rt, CLI_EXIT_SSH,
                             "SSH transport failure delivering the DDNS "
@@ -917,6 +944,19 @@ static int deliver_ddns_password(instance_runtime *rt, const char *ip,
     }
     rc = rt->svc.ssh_exec(argv, timeout_sec, NULL, &remote_rc);
     sshc_argv_free(argv);
+    if (rc == ENOENT || rc == ENOEXEC || rc == EACCES) {
+        return instance_fail(rt, CLI_EXIT_USAGE,
+                             "cannot execute ssh to install the DDNS password "
+                             "(%s); install the OpenSSH client",
+                             strerror(rc));
+    }
+    if (rc == SSHC_EAUTH) {
+        (void)instance_fail(rt, CLI_EXIT_SSH,
+                            "SSH authentication rejected installing the DDNS "
+                            "password");
+        ssh_auth_hint(rt);
+        return CLI_EXIT_SSH;
+    }
     if (rc == ENOTCONN) {
         (void)instance_fail(rt, CLI_EXIT_SSH,
                             "SSH transport failure installing the DDNS "
@@ -972,16 +1012,33 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
         return instance_fail(rt, CLI_EXIT_USAGE, "missing project");
     }
     /*
-     * Local tool preflight: host-key pinning requires ssh-keyscan. Fail before
-     * any AWS call or spend rather than midway through the launch.
+     * Local prerequisite preflight before any AWS call or spend: the identity
+     * file, the ssh client, scp (DDNS_ONBOX delivery) and ssh-keyscan (host-key
+     * pinning) must all be usable.
      */
-    instance_err(rt, "stackctl: preflight: checking local ssh-keyscan\n");
-    if (rt->svc.tool_available != NULL &&
-        !rt->svc.tool_available("ssh-keyscan")) {
-        return instance_fail(
-            rt, CLI_EXIT_USAGE,
-            "ssh-keyscan not found on PATH; install the OpenSSH client tools "
-            "(host-key pinning requires ssh-keyscan)");
+    {
+        char reason[256];
+
+        if (instance_ssh_prerequisites(&rt->cfg, rt->svc.tool_available,
+                                       rt->cfg.ddns_onbox, 1, reason,
+                                       sizeof reason) != 0) {
+            return instance_fail(rt, CLI_EXIT_USAGE, "%s", reason);
+        }
+    }
+
+    /*
+     * Local CLI inputs are validated before touching AWS: --arch and
+     * --instance-type are pure usage errors if invalid.
+     */
+    if (instance_select_arch(rt->cfg.arch, opts->arch, arch, sizeof arch,
+                             &why) != 0) {
+        return instance_fail(rt, CLI_EXIT_USAGE, "%s",
+                             why != NULL ? why : "invalid --arch");
+    }
+    if (instance_resolve_type(&rt->cfg, arch, opts->instance_type,
+                              instance_type, sizeof instance_type) != 0) {
+        return instance_fail(rt, CLI_EXIT_USAGE,
+                             "instance type is not in the %s allowlist", arch);
     }
 
     /* Identity guard: never spend or mutate as the wrong project identity. */
@@ -1027,16 +1084,10 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
     }
 
     /*
-     * Arch + AMI-region preflight. Every declared arch must resolve to a live
-     * AMI in this region before we spend on the selected one; mirror deploy's
+     * AMI-region preflight. Every declared arch must resolve to a live AMI in
+     * this region before we spend on the selected one; mirror deploy's
      * per-arch loop so a broken ARCH=both deploy is caught here, not mid-launch.
      */
-    if (instance_select_arch(rt->cfg.arch, opts->arch, arch, sizeof arch,
-                             &why) != 0) {
-        cfn_stack_list_free(&stacks);
-        return instance_fail(rt, CLI_EXIT_USAGE, "%s",
-                             why != NULL ? why : "invalid --arch");
-    }
     instance_err(rt, "stackctl: resolving the %s AMI\n", arch);
     {
         const char *const *arches = launch_arch_list(&rt->cfg);
@@ -1084,13 +1135,6 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
             }
             ec2_image_list_free(&images);
         }
-    }
-
-    if (instance_resolve_type(&rt->cfg, arch, opts->instance_type,
-                              instance_type, sizeof instance_type) != 0) {
-        cfn_stack_list_free(&stacks);
-        return instance_fail(rt, CLI_EXIT_USAGE,
-                             "instance type is not in the %s allowlist", arch);
     }
 
     /*
@@ -1553,6 +1597,28 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                                    snapshot_ip, "setup timed out",
                                    CLI_EXIT_LAUNCH);
             }
+            if (ssh_rc == ENOENT || ssh_rc == ENOEXEC || ssh_rc == EACCES) {
+                (void)instance_fail(
+                    rt, CLI_EXIT_USAGE,
+                    "cannot execute ssh for setup (%s); install the OpenSSH "
+                    "client",
+                    strerror(ssh_rc));
+                cfn_stack_list_free(&stacks);
+                return launch_fail(rt, opts, run_result.instance_id,
+                                   snapshot_ip,
+                                   "setup could not start the local ssh client",
+                                   CLI_EXIT_USAGE);
+            }
+            if (ssh_rc == SSHC_EAUTH) {
+                (void)instance_fail(rt, CLI_EXIT_SSH,
+                                    "SSH authentication rejected during setup");
+                ssh_auth_hint(rt);
+                cfn_stack_list_free(&stacks);
+                return launch_fail(rt, opts, run_result.instance_id,
+                                   snapshot_ip,
+                                   "setup SSH authentication failed",
+                                   CLI_EXIT_SSH);
+            }
             if (ssh_rc == ENOTCONN) {
                 (void)instance_fail(rt, CLI_EXIT_SSH,
                                     "SSH transport failure during setup");
@@ -1752,7 +1818,6 @@ int cli_cmd_launch(cli_ctx *ctx) {
     launch_options opts;
     cli_args args;
     int rc;
-    int timeout = 0;
 
     if (ctx == NULL) {
         return CLI_EXIT_USAGE;
@@ -1771,20 +1836,34 @@ int cli_cmd_launch(cli_ctx *ctx) {
     opts.spot_set = cli_args_flag(&args, "no-spot")
                         ? 0
                         : (cli_args_flag(&args, "spot") ? 1 : -1);
-    if (cli_args_value(&args, "instance-timeout") != NULL &&
-        instance_parse_seconds(cli_args_value(&args, "instance-timeout"),
-                               &timeout) == 0) {
-        opts.instance_timeout = timeout;
-    }
-    if (cli_args_value(&args, "ssh-timeout") != NULL &&
-        instance_parse_seconds(cli_args_value(&args, "ssh-timeout"),
-                               &timeout) == 0) {
-        opts.ssh_timeout = timeout;
-    }
-    if (cli_args_value(&args, "setup-timeout") != NULL &&
-        instance_parse_seconds(cli_args_value(&args, "setup-timeout"),
-                               &timeout) == 0) {
-        opts.setup_timeout = timeout;
+    {
+        const struct {
+            const char *name;
+            int *target;
+        } timeout_flags[] = {
+            {"instance-timeout", &opts.instance_timeout},
+            {"ssh-timeout", &opts.ssh_timeout},
+            {"setup-timeout", &opts.setup_timeout},
+        };
+
+        for (size_t i = 0; i < sizeof timeout_flags / sizeof timeout_flags[0];
+             i++) {
+            const char *value = cli_args_value(&args, timeout_flags[i].name);
+
+            if (value == NULL) {
+                continue;
+            }
+            if (instance_parse_seconds(value, timeout_flags[i].target) != 0) {
+                int code = cli_fail(
+                    ctx, CLI_EXIT_USAGE,
+                    "invalid --%s value '%s' (expected a positive number of "
+                    "seconds)",
+                    timeout_flags[i].name, value);
+
+                cli_args_free(&args);
+                return code;
+            }
+        }
     }
 
     rc = instance_services_open(&svc, config_project(cli_ctx_config(ctx)),

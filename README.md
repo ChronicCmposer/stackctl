@@ -33,9 +33,11 @@ An operator workstation needs:
 
 - Linux on amd64 or arm64.
 - Bazel 9.x (bzlmod only). The configured `BAZEL_COMMAND` (default `bazel`) is used for the
-  deploy freshness gate.
+  deploy freshness gate and release publishing.
+- `git` on `PATH`; `deploy` uses it for tag/work-tree/origin provenance.
 - `ssh`, `scp` and `ssh-keyscan` on `PATH`. `stackctl` execs OpenSSH; it never links a libssh.
-  `ssh-keyscan` is required for launch host-key pinning.
+  `ssh-keyscan` is required for launch host-key pinning; a missing OpenSSH tool is a fatal
+  preflight failure for `launch`, `start`, `stop` and `status`.
 - A checkout of the consuming repository, because the freshness gate and release provenance run
   with the repository root as their working directory.
 - AWS credentials in `~/.aws/credentials`: `[default]` for `provision`'s admin calls and
@@ -299,7 +301,8 @@ the CI user or the Image Builder roles.
 Re-runs are create-or-update. An update is previewed with a change set and requires
 confirmation unless `--yes` is given; `--dry-run` prints the preview and exits. After a decline
 or dry run, the change set is deleted and a leftover empty `REVIEW_IN_PROGRESS` shell stack is
-removed.
+removed. `--dry-run` never mints or deletes IAM keys and never writes `~/.aws/credentials`,
+even when the stack already conforms.
 
 | Flag | Meaning |
 |---|---|
@@ -383,7 +386,9 @@ counterpart. The write replaces only the matching `KEY=` line and is atomic, pre
 comments and key order.
 
 `--dry-run` prints `KEY: <old> -> <new>` for each changed key (unchanged keys are silent)
-without writing. Missing keys or a missing example file exit 1; nothing is appended or created.
+without writing. Missing keys or a missing example file exit 1 before any identity check or
+SSM read; an unwritable target exits 1 before a real write and before any identity check or
+SSM read (a dry run does not probe writability). Nothing is appended or created.
 The new pin reaches launches only after `deploy` moves it onto the stack, so the verb ends by
 printing "run deploy to apply".
 
@@ -402,8 +407,9 @@ launch [--arch <amd64|arm64>] [--instance-type <type>] [--variant <go|c>]
        [--instance-timeout <sec>] [--ssh-timeout <sec>] [--setup-timeout <sec>]
 ```
 
-Runs preflight first — AMI resolution, DDNS record and SSM parameter presence, non-empty
-`OPERATOR_CIDR`, and `ssh-keyscan` availability — all before any spend. It resolves the infra
+Runs preflight first — `SSH_IDENTITY` readability, `ssh`/`scp`/`ssh-keyscan` availability,
+`--arch`/`--instance-type`/timeout validation, AMI resolution, DDNS record and SSM parameter
+presence, and non-empty `OPERATOR_CIDR` — all before any spend. It resolves the infra
 stack outputs (missing stack exits 1), reads the DDNS secret, calls `RunInstances`, waits for an
 IP, updates and verifies DDNS, verifies the host key, binds known-hosts, extracts the bundle in
 a staging directory, runs the setup entrypoint from the bundle root, then replaces the previous
@@ -474,8 +480,10 @@ Read-only and lockless. Reports the infra stack status and key parameters; Proje
 instances, their states and launch AMIs; the pinned release versus the latest release; the DDNS
 record versus the actual instance IP; and known-hosts bindings.
 
-It also runs the prerequisite checks (Bazel, SSH tools, credentials profile, state directory,
-key pair and identity file), the AMI-region preflight, and these health checks:
+It also runs the prerequisite checks (Bazel, SSH tools including `ssh-keyscan`, credentials
+profile, state directory, key pair and identity file), the AMI-region preflight, and these
+health checks. Local prerequisite checks run before the project AWS client is initialised, so a
+missing credentials profile does not hide an unreadable identity or absent SSH tools.
 
 - Orphan instances whose launch nonce matches no completed launch record.
 - Missing release members or manifest-less garbage prefixes.

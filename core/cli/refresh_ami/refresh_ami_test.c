@@ -192,6 +192,19 @@ static int fake_write_fail_example(void *ud, const char *path,
     return 0;
 }
 
+typedef struct probe_fake {
+    int calls;
+    int rc;
+} probe_fake;
+
+static int fake_probe_writable(void *ud, const char *path) {
+    probe_fake *fake = ud;
+
+    (void)path;
+    fake->calls++;
+    return fake->rc;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Project fixture                                                           */
 /* ------------------------------------------------------------------------- */
@@ -461,6 +474,26 @@ static void test_missing_key_in_example(void) {
     CHECK(ctx != NULL, "ctx missing example pin");
     CHECK(cli_cmd_refresh_ami(ctx) == CLI_EXIT_USAGE,
           "missing example key is usage");
+    CHECK(fake.calls == 0, "no SSM read before local key validation");
+    cli_ctx_free(ctx);
+    refresh_ami_set_ops_for_test(NULL, NULL);
+    fixture_clear_env();
+}
+
+static void test_missing_example_file_skips_ssm(void) {
+    fixture fx;
+    cli_ctx *ctx;
+    fake_ssm fake = {.amd64 = "ami-newamd64"};
+
+    fixture_init(&fx, 0, "pinned", 1, 1);
+    fixture_setenv(&fx);
+    CHECK(unlink(fx.example_path) == 0, "example file removed");
+    refresh_ami_set_ops_for_test(&fake_ops, &fake);
+    ctx = make_ctx(&fx, NULL);
+    CHECK(ctx != NULL, "ctx missing example file");
+    CHECK(cli_cmd_refresh_ami(ctx) == CLI_EXIT_USAGE,
+          "missing example file is usage");
+    CHECK(fake.calls == 0, "no SSM read before local file validation");
     cli_ctx_free(ctx);
     refresh_ami_set_ops_for_test(NULL, NULL);
     fixture_clear_env();
@@ -486,6 +519,47 @@ static void test_dry_run_writes_nothing(void) {
     free(before);
     free(after);
     cli_ctx_free(ctx);
+    refresh_ami_set_ops_for_test(NULL, NULL);
+    fixture_clear_env();
+}
+
+static void test_dry_run_skips_writability_probe(void) {
+    fixture fx;
+    cli_ctx *ctx;
+    fake_ssm fake = {.amd64 = "ami-newamd64"};
+    probe_fake probe = {.rc = EROFS};
+    refresh_ami_file_ops file_ops = {.probe_writable = fake_probe_writable};
+
+    fixture_init(&fx, 0, "pinned", 1, 1);
+    fixture_setenv(&fx);
+    refresh_ami_set_ops_for_test(&fake_ops, &fake);
+    refresh_ami_set_file_ops_for_test(&file_ops, &probe);
+    ctx = make_ctx(&fx, "--dry-run");
+    CHECK(ctx != NULL, "ctx dry-run probe");
+    CHECK(cli_cmd_refresh_ami(ctx) == CLI_EXIT_OK,
+          "dry-run ignores an unwritable target");
+    CHECK(probe.calls == 0, "dry-run never runs the write probe");
+    cli_ctx_free(ctx);
+    refresh_ami_set_file_ops_for_test(NULL, NULL);
+    refresh_ami_set_ops_for_test(NULL, NULL);
+    fixture_clear_env();
+
+    /* A real write still probes before touching identity/SSM. */
+    fixture_init(&fx, 0, "pinned", 1, 1);
+    fixture_setenv(&fx);
+    fake = (fake_ssm){.amd64 = "ami-newamd64"};
+    probe = (probe_fake){.rc = EROFS};
+    refresh_ami_set_ops_for_test(&fake_ops, &fake);
+    refresh_ami_set_file_ops_for_test(&file_ops, &probe);
+    ctx = make_ctx(&fx, NULL);
+    CHECK(ctx != NULL, "ctx real-write probe");
+    CHECK(cli_cmd_refresh_ami(ctx) == CLI_EXIT_USAGE,
+          "unwritable target is a usage error on a real write");
+    CHECK(probe.calls >= 1, "real write runs the write probe");
+    CHECK(fake.identity_calls == 0 && fake.calls == 0,
+          "no identity/SSM call after the local probe failure");
+    cli_ctx_free(ctx);
+    refresh_ami_set_file_ops_for_test(NULL, NULL);
     refresh_ami_set_ops_for_test(NULL, NULL);
     fixture_clear_env();
 }
@@ -956,8 +1030,10 @@ int main(void) {
     test_dual_write();
     test_idempotent_second_run();
     test_missing_key_in_example();
+    test_missing_example_file_skips_ssm();
     test_dual_write_example_failure_leaves_local();
     test_dry_run_writes_nothing();
+    test_dry_run_skips_writability_probe();
     test_symlink_preserved();
     test_region_variant_targets();
     test_ssm_failure_maps_to_aws();

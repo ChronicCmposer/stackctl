@@ -40,6 +40,18 @@ extern "C" {
 int ini_upsert_section(const char *path, const char *section, const char *key,
                        const char *secret, char **backup_path_out);
 
+/*
+ * Atomically upsert two `key = value` pairs in `[section]`.
+ *
+ * Unlike two consecutive ini_upsert_section() calls, this builds the complete
+ * new file content first and replaces the target exactly once. A failure can
+ * therefore leave the previous file intact but can never persist only the
+ * first of the two values. Backup semantics match ini_upsert_section().
+ */
+int ini_upsert_pair(const char *path, const char *section, const char *key1,
+                    const char *value1, const char *key2, const char *value2,
+                    char **backup_path_out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -351,8 +351,9 @@ bazel run //deploy/aws:stackctl -- deploy --tag v0.1.0
 bazel run //deploy/aws:stackctl -- terminate
 ```
 
-`launch` runs preflight first (AMI, DDNS record and SSM parameter, non-empty
-`OPERATOR_CIDR`, `ssh-keyscan` availability) before any spend. It resolves the
+`launch` runs preflight first (readable `SSH_IDENTITY`, `ssh`/`scp`/`ssh-keyscan`
+availability, `--arch`/`--instance-type`/timeout validation, AMI, DDNS record and
+SSM parameter, non-empty `OPERATOR_CIDR`) before any spend. It resolves the
 infra stack outputs, launches, waits for an IP, updates and verifies DDNS, pins
 the host key in the dedicated store, runs the bundle entrypoint, and replaces the
 previous `Project`-tagged instance.

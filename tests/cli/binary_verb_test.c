@@ -488,6 +488,105 @@ static int run_binary(fixture *fx) {
     return 128 + WTERMSIG(status);
 }
 
+/*
+ * PF-12 ordering through the real CLI entry point: with both an unreadable
+ * SSH_IDENTITY and an AWS home that cannot authenticate, the local diagnostic
+ * must win. If services_open ran first, stderr would name AWS/credentials.
+ */
+static int run_binary_status_local_failure(fixture *fx) {
+    int out = open(fx->stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int err = open(fx->stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    char nohome[PATH_MAX];
+    pid_t pid;
+    int status = 0;
+
+    if (out < 0 || err < 0) {
+        perror("open");
+        exit(1);
+    }
+    snprintf(nohome, sizeof nohome, "%s/nohome", fx->root);
+    (void)mkdir(nohome, 0700);
+    (void)unlink(fx->identity);
+    pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        exit(1);
+    }
+    if (pid == 0) {
+        char *const argv[] = {fx->binary, "--project", fx->config_dir, "status",
+                              "--json", NULL};
+        char path[PATH_MAX];
+
+        if (dup2(out, STDOUT_FILENO) < 0 || dup2(err, STDERR_FILENO) < 0) {
+            _exit(126);
+        }
+        close(out);
+        close(err);
+        snprintf(path, sizeof path, "%s", fx->bin_dir);
+        if (setenv("PATH", path, 1) != 0 || setenv("HOME", nohome, 1) != 0 ||
+            setenv("XDG_STATE_HOME", fx->state, 1) != 0) {
+            _exit(126);
+        }
+        execv(fx->binary, argv);
+        _exit(127);
+    }
+    close(out);
+    close(err);
+    if (waitpid(pid, &status, 0) != pid) {
+        perror("waitpid");
+        exit(1);
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    return 128 + WTERMSIG(status);
+}
+
+static int run_binary_launch_invalid_timeout(fixture *fx) {
+    int out = open(fx->stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int err = open(fx->stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    pid_t pid;
+    int status = 0;
+
+    if (out < 0 || err < 0) {
+        perror("open");
+        exit(1);
+    }
+    pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        exit(1);
+    }
+    if (pid == 0) {
+        char *const argv[] = {fx->binary, "--project", fx->config_dir, "launch",
+                              "--setup-timeout", "0", NULL};
+        char path[PATH_MAX];
+
+        if (dup2(out, STDOUT_FILENO) < 0 || dup2(err, STDERR_FILENO) < 0) {
+            _exit(126);
+        }
+        close(out);
+        close(err);
+        snprintf(path, sizeof path, "%s", fx->bin_dir);
+        if (setenv("PATH", path, 1) != 0 || setenv("HOME", fx->home, 1) != 0 ||
+            setenv("XDG_STATE_HOME", fx->state, 1) != 0) {
+            _exit(126);
+        }
+        execv(fx->binary, argv);
+        _exit(127);
+    }
+    close(out);
+    close(err);
+    if (waitpid(pid, &status, 0) != pid) {
+        perror("waitpid");
+        exit(1);
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    return 128 + WTERMSIG(status);
+}
+
 static char *read_file(const char *path) {
     FILE *file = fopen(path, "r");
     long size;
@@ -554,6 +653,30 @@ int main(void) {
     }
     free(out);
     free(err);
+
+    rc = run_binary_status_local_failure(&fx);
+    err = read_file(fx.stderr_path);
+    CHECK(rc == 1, "unreadable identity is a usage error, not an AWS failure");
+    CHECK(err != NULL, "stderr captured for local status failure");
+    if (err != NULL) {
+        CHECK(strstr(err, "SSH_IDENTITY") != NULL,
+              "local SSH_IDENTITY diagnostic wins before AWS initialization");
+        CHECK(strstr(err, "cannot initialise AWS clients") == NULL,
+              "AWS client initialization did not run first");
+    }
+    free(err);
+
+    rc = run_binary_launch_invalid_timeout(&fx);
+    err = read_file(fx.stderr_path);
+    if (err != NULL) {
+        CHECK(rc == 1, "invalid --setup-timeout is a usage error");
+        CHECK(strstr(err, "setup-timeout") != NULL,
+              "invalid timeout diagnostic names the flag");
+    } else {
+        CHECK(0, "stderr captured for invalid timeout");
+    }
+    free(err);
+
     fixture_done(&fx);
     if (failures != 0) {
         fprintf(stderr, "binary_verb_test: %d failure(s)\n", failures);

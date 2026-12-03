@@ -42,6 +42,9 @@ typedef struct refresh_ami_file_ops {
                      size_t *len_out);
     int (*write_atomic)(void *ud, const char *path, const char *data,
                         size_t len);
+    /* Optional: prove `path` can be atomically replaced. NULL uses the
+     * production same-directory probe; tests inject a counter/failure. */
+    int (*probe_writable)(void *ud, const char *path);
 } refresh_ami_file_ops;
 
 typedef struct refresh_ami_env {

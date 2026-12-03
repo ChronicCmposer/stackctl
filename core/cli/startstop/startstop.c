@@ -143,6 +143,20 @@ int startstop_execute(instance_runtime *rt, const startstop_options *opts,
         return instance_fail(rt, CLI_EXIT_USAGE,
                              "SSH impossible; set OPERATOR_CIDR and redeploy");
     }
+    /*
+     * Validate local SSH prerequisites before target selection and before any
+     * known-hosts/binding mutation. start/stop always need the identity and
+     * ssh; ssh-keyscan is only needed when a binding is absent, so require it
+     * lazily there rather than blocking a bound run.
+     */
+    {
+        char reason[256];
+
+        if (instance_ssh_prerequisites(&rt->cfg, rt->svc.tool_available, 0, 0,
+                                       reason, sizeof reason) != 0) {
+            return instance_fail(rt, CLI_EXIT_USAGE, "%s", reason);
+        }
+    }
     /* Identity guard: re-assert the project identity before the state change. */
     rc = instance_identity_guard(rt);
     if (rc != CLI_EXIT_OK) {
@@ -240,11 +254,24 @@ int startstop_execute(instance_runtime *rt, const startstop_options *opts,
 
     store = kh_store(rt);
     if (rt->svc.kh_bound == NULL || !rt->svc.kh_bound(store, instance_id)) {
-        int verify = reverify_and_bind(rt, instance_id, ip, fqdn,
-                                       opts->trust_new_host_key);
+        char reason[256];
 
-        if (verify != CLI_EXIT_OK) {
-            return verify;
+        /*
+         * An unbound target needs ssh-keyscan. Prove it is installed before
+         * GetConsoleOutput, so a predictable local tool failure is a usage
+         * error rather than a late, misdiagnosed host-key failure.
+         */
+        if (instance_ssh_prerequisites(&rt->cfg, rt->svc.tool_available, 0, 1,
+                                       reason, sizeof reason) != 0) {
+            return instance_fail(rt, CLI_EXIT_USAGE, "%s", reason);
+        }
+        {
+            int verify = reverify_and_bind(rt, instance_id, ip, fqdn,
+                                           opts->trust_new_host_key);
+
+            if (verify != CLI_EXIT_OK) {
+                return verify;
+            }
         }
     }
 
@@ -289,11 +316,25 @@ int startstop_execute(instance_runtime *rt, const startstop_options *opts,
             return instance_fail(rt, CLI_EXIT_SSH,
                                  "SSH session interrupted by a signal");
         }
+        if (rc == ENOENT || rc == ENOEXEC || rc == EACCES) {
+            return instance_fail(rt, CLI_EXIT_USAGE,
+                                 "cannot execute ssh (%s); install the "
+                                 "OpenSSH client",
+                                 strerror(rc));
+        }
+        if (rc == SSHC_EAUTH) {
+            return instance_fail(
+                rt, CLI_EXIT_SSH,
+                "SSH authentication rejected; verify SSH_IDENTITY is the "
+                "correct key for this instance, is mode 0600, and is not "
+                "revoked");
+        }
         if (rc == ENOTCONN) {
             return instance_fail(
                 rt, CLI_EXIT_SSH,
                 "SSH transport failure; verify your current public IP is "
-                "within OPERATOR_CIDR (`stackctl status` checks this)");
+                "within OPERATOR_CIDR (`stackctl status` checks this) and that "
+                "SSH_IDENTITY is readable and accepted");
         }
         if (rc != 0) {
             return instance_fail(rt, CLI_EXIT_SSH,

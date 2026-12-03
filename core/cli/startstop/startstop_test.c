@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures;
 
@@ -29,8 +30,10 @@ static int g_bound;
 static char g_key_line[512];
 static char g_console[1024];
 static int g_console_present;
+static int g_console_calls;
 static int g_keyscan_null;
 static int g_ssh_fail;
+static int g_ssh_auth;
 static int g_ssh_eintr;
 static int g_remote_rc;
 static char g_argv[48][256];
@@ -38,6 +41,27 @@ static size_t g_argv_count;
 static char pinned_id[64];
 static char identity_arn[256];
 static int identity_fail;
+static char startstop_identity_path[256];
+static const char *startstop_missing_tool;
+
+static void ensure_identity_file(void) {
+    if (startstop_identity_path[0] != '\0') {
+        return;
+    }
+    snprintf(startstop_identity_path, sizeof startstop_identity_path,
+             "/tmp/stackctl-startstop-id-XXXXXX");
+    int fd = mkstemp(startstop_identity_path);
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+static int fake_tool_available(const char *name) {
+    return startstop_missing_tool != NULL &&
+                   strcmp(startstop_missing_tool, name) == 0
+               ? 0
+               : 1;
+}
 static int g_describe_calls;
 
 static int fake_describe(ec2_client *client, const ec2_filter *filters,
@@ -62,6 +86,7 @@ static int fake_console(ec2_client *client, const char *instance_id,
                         char **output) {
     (void)client;
     (void)instance_id;
+    g_console_calls++;
     if (!g_console_present) {
         *output = NULL;
         return 0;
@@ -122,6 +147,9 @@ static int fake_ssh(char *const argv[], int timeout,
     if (g_ssh_eintr) {
         return EINTR;
     }
+    if (g_ssh_auth) {
+        return SSHC_EAUTH;
+    }
     if (g_ssh_fail) {
         return ENOTCONN;
     }
@@ -138,8 +166,10 @@ static void reset_all(void) {
     memset(g_key_line, 0, sizeof g_key_line);
     memset(g_console, 0, sizeof g_console);
     g_console_present = 0;
+    g_console_calls = 0;
     g_keyscan_null = 0;
     g_ssh_fail = 0;
+    g_ssh_auth = 0;
     g_ssh_eintr = 0;
     g_remote_rc = 0;
     memset(g_argv, 0, sizeof g_argv);
@@ -148,6 +178,7 @@ static void reset_all(void) {
     snprintf(identity_arn, sizeof identity_arn, "%s",
              "arn:aws:iam::123456789012:user/demo");
     identity_fail = 0;
+    startstop_missing_tool = NULL;
     g_describe_calls = 0;
 }
 
@@ -172,7 +203,9 @@ static void make_runtime(instance_runtime *rt, instance_services *svc) {
     snprintf(cfg.project, sizeof cfg.project, "%s", "demo");
     snprintf(cfg.region, sizeof cfg.region, "%s", "us-east-1");
     snprintf(cfg.key_name, sizeof cfg.key_name, "%s", "demo-key");
-    snprintf(cfg.ssh_identity, sizeof cfg.ssh_identity, "%s", "/tmp/id");
+    ensure_identity_file();
+    snprintf(cfg.ssh_identity, sizeof cfg.ssh_identity, "%s",
+             startstop_identity_path);
     snprintf(cfg.ssh_user, sizeof cfg.ssh_user, "%s", "ec2-user");
     cfg.ssh_port = 22;
     snprintf(cfg.service_unit, sizeof cfg.service_unit, "%s", "demo.service");
@@ -186,6 +219,7 @@ static void make_runtime(instance_runtime *rt, instance_services *svc) {
     svc->kh_pin = fake_kh_pin;
     svc->ssh_exec = fake_ssh;
     svc->iam_get_caller_identity = fake_identity;
+    svc->tool_available = fake_tool_available;
 
     instance_runtime_init(rt, &cfg, NULL, svc, 0, 0, 0);
     rt->out = tmpfile();
@@ -208,6 +242,21 @@ static int argv_has(const char *needle) {
         }
     }
     return 0;
+}
+
+static int stream_contains(FILE *stream, const char *needle) {
+    char buffer[8192];
+    size_t got;
+
+    if (stream == NULL) {
+        return 0;
+    }
+    fflush(stream);
+    rewind(stream);
+    got = fread(buffer, 1, sizeof buffer - 1, stream);
+    buffer[got] = '\0';
+    clearerr(stream);
+    return strstr(buffer, needle) != NULL;
 }
 
 static void configure_matching_console(void) {
@@ -317,6 +366,46 @@ static void test_missing_service_unit_is_exit1(void) {
     free_runtime(&rt);
 }
 
+static void test_missing_identity_is_exit1_before_state(void) {
+    instance_runtime rt;
+    instance_services svc;
+    startstop_options opts = {0};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    snprintf(rt.cfg.ssh_identity, sizeof rt.cfg.ssh_identity, "%s",
+             "/tmp/stackctl-missing-identity-xyz");
+    add_instance("i-1", "running", "203.0.113.9");
+
+    rc = startstop_execute(&rt, &opts, STARTSTOP_STOP);
+
+    CHECK(rc == CLI_EXIT_USAGE, "unreadable SSH_IDENTITY is exit 1");
+    CHECK(g_describe_calls == 0, "no target lookup before local preflight");
+    CHECK(pinned_id[0] == '\0', "no known-hosts pin before local preflight");
+    CHECK(g_argv_count == 0, "no ssh command before local preflight");
+    free_runtime(&rt);
+}
+
+static void test_missing_ssh_is_exit1_before_state(void) {
+    instance_runtime rt;
+    instance_services svc;
+    startstop_options opts = {0};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    startstop_missing_tool = "ssh";
+    add_instance("i-1", "running", "203.0.113.9");
+
+    rc = startstop_execute(&rt, &opts, STARTSTOP_STOP);
+
+    CHECK(rc == CLI_EXIT_USAGE, "missing ssh is exit 1");
+    CHECK(g_describe_calls == 0, "no target lookup when ssh is missing");
+    CHECK(pinned_id[0] == '\0', "no known-hosts pin when ssh is missing");
+    free_runtime(&rt);
+}
+
 static void test_empty_operator_cidr_is_exit1_without_aws(void) {
     instance_runtime rt;
     instance_services svc;
@@ -394,6 +483,48 @@ static void test_unbound_topu_flag_pins(void) {
     free_runtime(&rt);
 }
 
+static void test_unbound_missing_keyscan_fails_before_console(void) {
+    instance_runtime rt;
+    instance_services svc;
+    startstop_options opts = {0};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    add_instance("i-1", "running", "203.0.113.9");
+    startstop_missing_tool = "ssh-keyscan";
+
+    rc = startstop_execute(&rt, &opts, STARTSTOP_START);
+
+    CHECK(rc == CLI_EXIT_USAGE, "unbound missing ssh-keyscan is a usage error");
+    CHECK(g_console_calls == 0,
+          "no GetConsoleOutput before the local keyscan check");
+    CHECK(pinned_id[0] == '\0', "no binding is written");
+    free_runtime(&rt);
+}
+
+static void test_ssh_authentication_failure_is_local_key_hint(void) {
+    instance_runtime rt;
+    instance_services svc;
+    startstop_options opts = {0};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    add_instance("i-1", "running", "203.0.113.9");
+    g_bound = 1;
+    g_ssh_auth = 1;
+
+    rc = startstop_execute(&rt, &opts, STARTSTOP_START);
+
+    CHECK(rc == CLI_EXIT_SSH, "SSH authentication failure is exit 7");
+    CHECK(stream_contains(rt.err, "authentication rejected"),
+          "auth diagnostic names authentication");
+    CHECK(!stream_contains(rt.err, "OPERATOR_CIDR"),
+          "auth diagnostic does not lead with OPERATOR_CIDR");
+    free_runtime(&rt);
+}
+
 static void test_ssh_transport_failure_is_exit7(void) {
     instance_runtime rt;
     instance_services svc;
@@ -409,6 +540,8 @@ static void test_ssh_transport_failure_is_exit7(void) {
     rc = startstop_execute(&rt, &opts, STARTSTOP_START);
 
     CHECK(rc == CLI_EXIT_SSH, "SSH transport failure is exit 7");
+    CHECK(stream_contains(rt.err, "OPERATOR_CIDR"),
+          "transport diagnostic carries the OPERATOR_CIDR hint");
     free_runtime(&rt);
 }
 
@@ -514,8 +647,12 @@ int main(void) {
     test_zero_running_is_exit1();
     test_two_running_is_exit1();
     test_missing_service_unit_is_exit1();
+    test_missing_identity_is_exit1_before_state();
+    test_missing_ssh_is_exit1_before_state();
     test_empty_operator_cidr_is_exit1_without_aws();
     test_unbound_reverifies_and_pins();
+    test_unbound_missing_keyscan_fails_before_console();
+    test_ssh_authentication_failure_is_local_key_hint();
     test_unbound_no_console_without_flag_is_exit7();
     test_unbound_topu_flag_pins();
     test_ssh_transport_failure_is_exit7();
@@ -525,6 +662,7 @@ int main(void) {
     test_identity_mismatch_is_exit3();
     test_identity_api_error_is_exit2();
 
+    unlink(startstop_identity_path);
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

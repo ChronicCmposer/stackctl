@@ -293,11 +293,13 @@ static int tool_present(const char *name) {
     for (token = strtok_r(copy, ":", &save); token != NULL;
          token = strtok_r(NULL, ":", &save)) {
         char candidate[1024];
+        struct stat info;
 
         if (snprintf(candidate, sizeof candidate, "%s/%s", token, name) < 0) {
             continue;
         }
-        if (access(candidate, X_OK) == 0) {
+        if (stat(candidate, &info) == 0 && S_ISREG(info.st_mode) &&
+            access(candidate, X_OK) == 0) {
             found = 1;
             break;
         }
@@ -312,7 +314,10 @@ static int command_available(const char *command) {
         return 0;
     }
     if (strchr(command, '/') != NULL) {
-        return access(command, X_OK) == 0;
+        struct stat info;
+
+        return stat(command, &info) == 0 && S_ISREG(info.st_mode) &&
+               access(command, X_OK) == 0;
     }
     return tool_present(command);
 }
@@ -964,22 +969,15 @@ static void check_prerequisites(instance_runtime *rt,
         *fatal = 1;
         return;
     }
-    if (rt->cfg.ssh_identity[0] == '\0' ||
-        access(rt->cfg.ssh_identity, R_OK) != 0) {
-        instance_fail(rt, CLI_EXIT_USAGE,
-                      "SSH_IDENTITY is missing or unreadable: %s",
-                      rt->cfg.ssh_identity);
-        *fatal = 1;
-        return;
-    }
-    if (!tool_present("ssh") || !tool_present("scp")) {
-        instance_fail(rt, CLI_EXIT_USAGE, "ssh/scp not found on PATH");
-        *fatal = 1;
-        return;
-    }
-    if (!tool_present("ssh-keyscan")) {
-        add_warning(report, "ssh-keyscan not found on PATH (launch cannot pin "
-                            "host keys)");
+    {
+        char reason[256];
+
+        if (instance_ssh_prerequisites(&rt->cfg, instance_tool_available, 1, 1,
+                                       reason, sizeof reason) != 0) {
+            instance_fail(rt, CLI_EXIT_USAGE, "%s", reason);
+            *fatal = 1;
+            return;
+        }
     }
     if (opts->bazel_command != NULL && opts->bazel_command[0] != '\0') {
         report->bazel_checked = 1;
@@ -1491,11 +1489,40 @@ int cli_cmd_status(cli_ctx *ctx) {
     if (rc != 0) {
         return cli_fail(ctx, CLI_EXIT_USAGE, "invalid status arguments");
     }
+
+    /*
+     * Run the local prerequisites before initialising the project AWS client:
+     * a missing credentials profile must not hide an unreadable SSH_IDENTITY
+     * or absent SSH tools. This uses a runtime with an empty services vtable.
+     */
+    {
+        instance_services local_only;
+        instance_runtime local_rt;
+        status_report local_report;
+        int fatal = 0;
+
+        memset(&local_only, 0, sizeof local_only);
+        memset(&local_report, 0, sizeof local_report);
+        if (instance_runtime_from_ctx(&local_rt, ctx, &local_only) != 0) {
+            cli_args_free(&args);
+            return cli_fail(ctx, CLI_EXIT_USAGE,
+                            "cannot initialise the status runtime");
+        }
+        check_prerequisites(&local_rt, &opts, &local_report, &fatal);
+        if (fatal) {
+            cli_args_free(&args);
+            return CLI_EXIT_USAGE;
+        }
+    }
+
     rc = instance_services_open(&svc, config_project(cli_ctx_config(ctx)),
                                 config_region(cli_ctx_config(ctx)));
     if (rc != 0) {
         cli_args_free(&args);
-        return cli_fail(ctx, CLI_EXIT_USAGE, "cannot initialise AWS clients");
+        return cli_fail(ctx, CLI_EXIT_USAGE,
+                        "cannot initialise AWS clients for project profile %s "
+                        "(check ~/.aws/credentials)",
+                        config_project(cli_ctx_config(ctx)));
     }
     if (instance_runtime_from_ctx(&rt, ctx, &svc) != 0) {
         instance_services_close(&svc);

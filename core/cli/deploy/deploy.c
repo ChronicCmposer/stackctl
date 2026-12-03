@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -43,6 +44,12 @@ struct prod_context {
     FILE *err;             /* diagnostic stream for publish failures */
     const deploy_ops *ops; /* complete_ops, for optional in-vtable seams */
     void *ops_ud;
+    /*
+     * Artifacts enumerated and validated by preflight_publish, handed to the
+     * immediately following publish step so it does not repeat the same local
+     * `bazel cquery`. Owned by this context until taken or freed.
+     */
+    char *pending_publish_paths;
 };
 
 void deploy_set_ops_for_test(const deploy_ops *ops, void *ud) {
@@ -1213,20 +1220,20 @@ static int upload_artifact(s3_client *client, const char *bucket,
         rc = errno != 0 ? errno : ENOENT;
         fprintf(err, "stackctl: s3 put: cannot read artifact %s: %s\n", path,
                 strerror(rc));
-        return rc;
+        return DEPLOY_PUBLISH_LOCAL_ERROR;
     }
     if (fseek(file, 0, SEEK_END) != 0) {
         fclose(file);
         fprintf(err, "stackctl: s3 put: cannot seek artifact %s: %s\n", path,
                 strerror(EIO));
-        return EIO;
+        return DEPLOY_PUBLISH_LOCAL_ERROR;
     }
     size = ftell(file);
     if (size < 0) {
         fclose(file);
         fprintf(err, "stackctl: s3 put: cannot size artifact %s: %s\n", path,
                 strerror(EIO));
-        return EIO;
+        return DEPLOY_PUBLISH_LOCAL_ERROR;
     }
     rewind(file);
     data = malloc((size_t)size + 1);
@@ -1241,7 +1248,7 @@ static int upload_artifact(s3_client *client, const char *bucket,
         fclose(file);
         fprintf(err, "stackctl: s3 put: cannot read artifact %s: %s\n", path,
                 strerror(EIO));
-        return EIO;
+        return DEPLOY_PUBLISH_LOCAL_ERROR;
     }
     fclose(file);
 
@@ -1455,12 +1462,40 @@ static int prod_cquery_files(const struct prod_context *ctx,
     return *paths != NULL ? 0 : ENOMEM;
 }
 
+/*
+ * Reuse the preflight enumeration when it is present; otherwise (a caller that
+ * skipped preflight) enumerate once here. Taking the cached list prevents a
+ * second cquery from observing a different artifact set mid-publish.
+ */
+static int take_publish_paths(struct prod_context *ctx, const char *repo_root,
+                              const char *targets, char **paths) {
+    if (ctx != NULL && ctx->pending_publish_paths != NULL) {
+        *paths = ctx->pending_publish_paths;
+        ctx->pending_publish_paths = NULL;
+        return 0;
+    }
+    return prod_cquery_files(ctx, repo_root, targets, paths);
+}
+
+static int prod_preflight_publish(void *ud, const char *repo_root,
+                                  const char *targets);
+
 int deploy_prod_cquery_files_for_test(const char *repo_root, const char *bazel,
                                       const char *targets, char **paths_out) {
     struct prod_context ctx = {0};
 
     ctx.bazel = bazel;
     return prod_cquery_files(&ctx, repo_root, targets, paths_out);
+}
+
+int deploy_prod_preflight_publish_for_test(const char *repo_root,
+                                           const char *bazel,
+                                           const char *targets, FILE *err) {
+    struct prod_context ctx = {0};
+
+    ctx.bazel = bazel;
+    ctx.err = err;
+    return prod_preflight_publish(&ctx, repo_root, targets);
 }
 
 static int prod_publish_release(void *ud, const char *bucket, const char *tag,
@@ -1471,24 +1506,37 @@ static int prod_publish_release(void *ud, const char *bucket, const char *tag,
     char *paths = NULL;
     int rc;
 
-    const struct prod_context *ctx = ud;
+    struct prod_context *ctx = ud;
     FILE *err = ctx != NULL && ctx->err != NULL ? ctx->err : stderr;
 
+    /*
+     * Enumerate local artifacts before touching S3: a local cquery failure is
+     * a local freshness problem, not an AWS error. Reuse the preflight list
+     * when available so publish does not run the same cquery twice.
+     */
+    if (take_publish_paths(ctx, repo_root, targets, &paths) != 0) {
+        fprintf(err,
+                "stackctl: publishing release %s: cannot enumerate release "
+                "artifacts with bazel cquery\n",
+                tag);
+        return DEPLOY_PUBLISH_LOCAL_ERROR;
+    }
+    if (paths == NULL || paths[0] == '\0') {
+        fprintf(err,
+                "stackctl: publishing release %s: no release artifacts were "
+                "enumerated\n",
+                tag);
+        free(paths);
+        return DEPLOY_PUBLISH_LOCAL_ERROR;
+    }
     rc = s3_open(ctx != NULL ? ctx->project : "default",
                  ctx != NULL ? ctx->region : "us-east-1", &aws, &client);
     if (rc != 0) {
         fprintf(err, "stackctl: publishing release %s: cannot open S3 client: "
                      "%s\n",
                 tag, strerror(rc));
+        free(paths);
         return rc;
-    }
-    if (prod_cquery_files(ctx, repo_root, targets, &paths) != 0) {
-        fprintf(err,
-                "stackctl: publishing release %s: cannot enumerate release "
-                "artifacts with bazel cquery: %s\n",
-                tag, strerror(EIO));
-        s3_close(aws, client);
-        return EIO;
     }
     rc = publish_paths(client, bucket, tag, paths, err, sha_out, cap);
     free(paths);
@@ -1879,7 +1927,176 @@ static int prod_list_releases(void *ud, const char *bucket, char *out,
     return rc;
 }
 
+/* Resolve a bare command name or explicit path to an executable regular file. */
+static int deploy_tool_available(const char *name) {
+    const char *path;
+    const char *start;
+    struct stat info;
+
+    if (name == NULL || name[0] == '\0') {
+        return 0;
+    }
+    if (strchr(name, '/') != NULL) {
+        return stat(name, &info) == 0 && S_ISREG(info.st_mode) &&
+               access(name, X_OK) == 0;
+    }
+    path = getenv("PATH");
+    if (path == NULL) {
+        return 0;
+    }
+    start = path;
+    for (;;) {
+        const char *end = strchr(start, ':');
+        size_t dir_len = end != NULL ? (size_t)(end - start) : strlen(start);
+        char candidate[PATH_MAX];
+        int written;
+
+        if (dir_len == 0) {
+            written = snprintf(candidate, sizeof candidate, "./%s", name);
+        } else {
+            written = snprintf(candidate, sizeof candidate, "%.*s/%s",
+                               (int)dir_len, start, name);
+        }
+        if (written > 0 && (size_t)written < sizeof candidate &&
+            stat(candidate, &info) == 0 && S_ISREG(info.st_mode) &&
+            access(candidate, X_OK) == 0) {
+            return 1;
+        }
+        if (end == NULL) {
+            break;
+        }
+        start = end + 1;
+    }
+    return 0;
+}
+
+static int prod_preflight_local(void *ud, const char *repo_root,
+                                const char *bazel_command, int require_git,
+                                int require_bazel) {
+    (void)ud;
+    if (require_git) {
+        char quoted_root[PATH_MAX * 2];
+        char command[PATH_MAX * 3];
+
+        if (!deploy_tool_available("git")) {
+            fprintf(stderr,
+                    "stackctl: git not found on PATH; install git for release "
+                    "provenance\n");
+            return CLI_EXIT_USAGE;
+        }
+        if (deploy_shell_quote(repo_root, quoted_root,
+                               sizeof quoted_root) != 0) {
+            return CLI_EXIT_USAGE;
+        }
+        if (snprintf(command, sizeof command,
+                     "git -C %s rev-parse --is-inside-work-tree >/dev/null "
+                     "2>&1",
+                     quoted_root) >= (int)sizeof command) {
+            return CLI_EXIT_USAGE;
+        }
+        if (system(command) != 0) {
+            fprintf(stderr,
+                    "stackctl: %s is not a Git work tree; deploy needs the "
+                    "repository checkout\n",
+                    repo_root);
+            return CLI_EXIT_USAGE;
+        }
+    }
+    if (require_bazel &&
+        (bazel_command == NULL || bazel_command[0] == '\0' ||
+         !deploy_tool_available(bazel_command))) {
+        fprintf(stderr,
+                "stackctl: BAZEL_COMMAND %s not found; install Bazel or fix "
+                "BAZEL_COMMAND\n",
+                bazel_command != NULL && bazel_command[0] != '\0'
+                    ? bazel_command
+                    : "(unset)");
+        return CLI_EXIT_USAGE;
+    }
+    return CLI_EXIT_OK;
+}
+
+static int prod_preflight_publish(void *ud, const char *repo_root,
+                                  const char *targets) {
+    struct prod_context *ctx = ud;
+    FILE *err = ctx != NULL && ctx->err != NULL ? ctx->err : stderr;
+    char *paths = NULL;
+    const char *cursor;
+    int regular_count = 0;
+    int rc;
+
+    rc = prod_cquery_files(ctx, repo_root, targets, &paths);
+    if (rc != 0 || paths == NULL) {
+        fprintf(err,
+                "stackctl: cannot enumerate release artifacts with bazel "
+                "cquery; build the release targets or drop --skip-build\n");
+        free(paths);
+        return CLI_EXIT_FRESHNESS;
+    }
+    cursor = paths;
+    while (cursor != NULL && *cursor != '\0') {
+        const char *newline = strchr(cursor, '\n');
+        size_t len = newline != NULL ? (size_t)(newline - cursor)
+                                     : strlen(cursor);
+        char artifact[PATH_MAX];
+        struct stat info;
+
+        if (len > 0 && len < sizeof artifact) {
+            memcpy(artifact, cursor, len);
+            artifact[len] = '\0';
+            if (stat(artifact, &info) != 0 || !S_ISREG(info.st_mode) ||
+                access(artifact, R_OK) != 0) {
+                fprintf(err,
+                        "stackctl: release artifact %s is missing or "
+                        "unreadable; build the release targets or drop "
+                        "--skip-build\n",
+                        artifact);
+                free(paths);
+                return CLI_EXIT_FRESHNESS;
+            }
+            regular_count++;
+        }
+        cursor = newline != NULL ? newline + 1 : NULL;
+    }
+    if (regular_count == 0) {
+        fprintf(err,
+                "stackctl: no release artifacts were enumerated; build the "
+                "release targets or drop --skip-build\n");
+        free(paths);
+        return CLI_EXIT_FRESHNESS;
+    }
+    if (ctx != NULL) {
+        free(ctx->pending_publish_paths);
+        ctx->pending_publish_paths = paths;
+    } else {
+        free(paths);
+    }
+    return CLI_EXIT_OK;
+}
+
+/* Test-only: run the production preflight, then take the publish artifact
+ * list through the same reuse path publish_release uses. */
+int deploy_prod_publish_paths_after_preflight_for_test(
+    const char *repo_root, const char *bazel, const char *targets,
+    char **paths_out) {
+    struct prod_context ctx = {0};
+    int rc;
+
+    ctx.bazel = bazel;
+    ctx.err = stderr;
+    rc = prod_preflight_publish(&ctx, repo_root, targets);
+    if (rc != CLI_EXIT_OK) {
+        free(ctx.pending_publish_paths);
+        return rc;
+    }
+    rc = take_publish_paths(&ctx, repo_root, targets, paths_out);
+    free(ctx.pending_publish_paths);
+    return rc;
+}
+
 static const deploy_ops complete_ops = {
+    .preflight_local = prod_preflight_local,
+    .preflight_publish = prod_preflight_publish,
     .git_provenance = prod_provenance,
     .freshness = prod_freshness,
     .resolve_bucket = prod_bucket,
@@ -2398,6 +2615,13 @@ static int publish_and_verify(deploy_env *env, const deploy_ops *ops, void *ud,
 
     rc = ops->publish_release(ud, bucket, env->tag, repo_root, targets,
                               env->manifest_sha, sizeof(env->manifest_sha));
+    if (rc == DEPLOY_PUBLISH_LOCAL_ERROR) {
+        fprintf(env->err,
+                "stackctl: cannot enumerate or read local release artifacts "
+                "for %s; build the release targets or drop --skip-build\n",
+                env->tag);
+        return CLI_EXIT_FRESHNESS;
+    }
     if (rc != 0) {
         fprintf(env->err, "stackctl: publishing release %s failed: %s\n",
                 env->tag, strerror(rc));
@@ -2499,6 +2723,20 @@ static int deploy_run_impl(deploy_env *env) {
         const char *bwd = config_build_working_directory();
 
         snprintf(repo_root, sizeof(repo_root), "%s", bwd != NULL ? bwd : ".");
+    }
+
+    /*
+     * Local tool/repository preflight before any provenance, freshness or AWS
+     * work. A missing git/BAZEL_COMMAND or a non-Git checkout is a usage error,
+     * not a provenance or freshness failure.
+     */
+    if (ops->preflight_local != NULL) {
+        rc = ops->preflight_local(ud, repo_root,
+                                  config_get(env->cfg, "BAZEL_COMMAND"),
+                                  !rollback, !rollback);
+        if (rc != CLI_EXIT_OK) {
+            return rc;
+        }
     }
 
     template_override = config_get(env->cfg, "TEMPLATE_OVERRIDE");
@@ -2783,6 +3021,17 @@ static int deploy_run_impl(deploy_env *env) {
          */
         deploy_cs_outcome create_outcome = {0};
 
+        /*
+         * Prove the local publish path before the first CREATE change set:
+         * --skip-build can bypass freshness, but the bootstrap must not create
+         * the stack only to fail enumerating/reading local artifacts.
+         */
+        if (need_publish != 0 && ops->preflight_publish != NULL) {
+            rc = ops->preflight_publish(ud, repo_root, targets);
+            if (rc != CLI_EXIT_OK) {
+                goto done;
+            }
+        }
         build_change_set_params(env, project, 0, ami_pinned, ami_ids,
                                 ami_arches, ami_count, params, &param_count);
         if (env->json == 0) {
@@ -2837,8 +3086,16 @@ static int deploy_run_impl(deploy_env *env) {
             goto done;
         }
     } else {
-        /* Existing stack: publish first, then a single recording change set. */
+        /* Existing stack: prove the local publish set, then publish first and
+         * run a single recording change set. An empty cquery result is a local
+         * freshness problem, not a successful manifest-less release. */
         if (need_publish != 0) {
+            if (ops->preflight_publish != NULL) {
+                rc = ops->preflight_publish(ud, repo_root, targets);
+                if (rc != CLI_EXIT_OK) {
+                    goto done;
+                }
+            }
             rc = publish_and_verify(env, ops, ud, bucket, repo_root, targets);
             if (rc != CLI_EXIT_OK) {
                 goto done;
@@ -2891,6 +3148,7 @@ static int deploy_run_impl(deploy_env *env) {
     rc = CLI_EXIT_OK;
 
 done:
+    free(prod_ctx.pending_publish_paths);
     free(template_body);
     ops->stack_list_free(ud, &stacks);
     ops->cfn_destroy(ud, client);

@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "aws.h"
@@ -194,6 +195,91 @@ static int credentials_path(char *out, size_t cap) {
 }
 
 /*
+ * Prove that the local credentials file can be persisted before any IAM key is
+ * deleted or created. Resolves $HOME/.aws, ensures the directory exists, and
+ * creates+unlinks a mode-0600 probe file in it (the same atomic-replace
+ * requirement the real write uses). Returns 0 or an errno-style code.
+ */
+static int prod_credentials_preflight(void *ud) {
+    const char *home = getenv("HOME");
+    char dir[PATH_MAX];
+    char path[PATH_MAX];
+    char probe[PATH_MAX];
+    struct stat info;
+    int fd;
+    int written;
+
+    (void)ud;
+    if (home == NULL || home[0] == '\0') {
+        return ENOENT;
+    }
+    written = snprintf(dir, sizeof dir, "%s/.aws", home);
+    if (written < 0 || (size_t)written >= sizeof dir) {
+        return ENAMETOOLONG;
+    }
+    if (stat(dir, &info) != 0) {
+        if (errno != ENOENT) {
+            return errno;
+        }
+        if (mkdir(dir, 0700) != 0) {
+            return errno;
+        }
+    } else if (!S_ISDIR(info.st_mode)) {
+        return ENOTDIR;
+    }
+    written = snprintf(path, sizeof path, "%s/credentials", dir);
+    if (written < 0 || (size_t)written >= sizeof path) {
+        return ENAMETOOLONG;
+    }
+    if (stat(path, &info) == 0) {
+        if (!S_ISREG(info.st_mode)) {
+            return EINVAL;
+        }
+        /*
+         * The writer reads the existing file to preserve every other section
+         * before replacing it. A regular but unreadable file cannot be
+         * updated, so reject it here rather than after CFN work.
+         */
+        if (access(path, R_OK) != 0) {
+            return errno;
+        }
+        /*
+         * Do not require the target file itself to be writable: the writer
+         * replaces it via a same-directory temp file and rename(2), so only the
+         * directory capability probed below is required. A read-only 0444
+         * credentials file in a writable directory is a valid target.
+         */
+    } else if (errno != ENOENT) {
+        return errno;
+    }
+    written = snprintf(probe, sizeof probe, "%s/.stackctl-cred-XXXXXX", dir);
+    if (written < 0 || (size_t)written >= sizeof probe) {
+        return ENAMETOOLONG;
+    }
+    fd = mkstemp(probe);
+    if (fd < 0) {
+        return errno;
+    }
+    if (fchmod(fd, 0600) != 0) {
+        int rc = errno;
+
+        close(fd);
+        unlink(probe);
+        return rc;
+    }
+    if (close(fd) != 0) {
+        int rc = errno;
+
+        unlink(probe);
+        return rc;
+    }
+    if (unlink(probe) != 0) {
+        return errno;
+    }
+    return 0;
+}
+
+/*
  * Read the `aws_access_key_id` of `[profile]` from ~/.aws/credentials. A
  * missing file/profile yields success with *out = NULL (an absent key is not
  * an error). core/ini exposes only an upsert API, so the read side is local.
@@ -271,8 +357,6 @@ static int prod_credentials_write(void *ud, const char *profile,
                                   const char *key_id, const char *secret,
                                   char **backup_out) {
     char path[PATH_MAX];
-    char *first_backup = NULL;
-    char *second_backup = NULL;
     int rc;
 
     (void)ud;
@@ -283,23 +367,12 @@ static int prod_credentials_write(void *ud, const char *profile,
     if (rc != 0) {
         return rc;
     }
-    rc = ini_upsert_section(path, profile, "aws_access_key_id", key_id,
-                            &first_backup);
-    if (rc == 0) {
-        rc = ini_upsert_section(path, profile, "aws_secret_access_key", secret,
-                                &second_backup);
-    }
-    if (backup_out != NULL) {
-        /* Prefer the backup taken before the pair of writes. */
-        *backup_out = first_backup != NULL ? first_backup : second_backup;
-        if (first_backup != NULL) {
-            free(second_backup);
-        }
-    } else {
-        free(first_backup);
-        free(second_backup);
-    }
-    return rc;
+    /*
+     * Write the id and secret as one atomic replace. Two independent upserts
+     * could leave the new id beside the old secret if the second write failed.
+     */
+    return ini_upsert_pair(path, profile, "aws_access_key_id", key_id,
+                           "aws_secret_access_key", secret, backup_out);
 }
 
 /*
@@ -396,6 +469,7 @@ static const provision_ops production_ops = {
     .iam_keys_free = prod_iam_keys_free,
     .credentials_key_id = prod_credentials_key_id,
     .credentials_write = prod_credentials_write,
+    .credentials_preflight = prod_credentials_preflight,
     .retry_pause = prod_retry_pause,
     .read_template = prod_read_template,
     .read_template_path = prod_read_template_path,
@@ -612,6 +686,25 @@ static int key_is_active(const iam_key *keys, size_t count,
     return 0;
 }
 
+/*
+ * Pick the key to preserve while freeing an IAM slot for a replacement. The
+ * live local key is best; otherwise the first Active key; a list with no
+ * Active key (both Inactive) can only preserve its first entry.
+ */
+static const char *choose_fallback_key(const iam_key *keys, size_t count,
+                                       const char *local_key, int local_live) {
+    if (local_live) {
+        return local_key;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (keys[i].access_key_id != NULL && keys[i].status != NULL &&
+            strcmp(keys[i].status, "Active") == 0) {
+            return keys[i].access_key_id;
+        }
+    }
+    return count > 0 ? keys[0].access_key_id : NULL;
+}
+
 static int delete_keys_except(const provision_ops *ops, void *ud,
                               aws_ctx *admin, const char *user,
                               const iam_key *keys, size_t count,
@@ -705,18 +798,21 @@ static int ensure_user_key(const provision_env *env, const provision_ops *ops,
      * every operator IAM key and mints exactly one replacement. That is safe
      * by design — the new key is written back to this host's credentials file
      * — but any other machine still holding the old key loses operator access.
-     * Do not "fix" this by preserving keys here; the caller warns and the
-     * one-key invariant is intentional.
+     * The caller warns, and creation keeps at most one live fallback key
+     * (preferring the local one) until the replacement is persisted, so a
+     * failed write cannot leave the project with no usable key.
      */
     char *local_key = NULL;
     iam_key *keys = NULL;
     size_t count = 0;
     size_t created_count = 0;
+    char created_id[128] = {0};
     int rc;
 
     rc = ops->credentials_key_id(ud, profile, &local_key);
     if (rc != 0) {
-        return rc;
+        /* A local read failure is not an AWS/IAM error. */
+        return PROVISION_LOCAL_CREDENTIALS_ERROR;
     }
     rc = ops->iam_list_keys(ud, admin, user, &keys, &count);
     if (rc != 0) {
@@ -747,25 +843,60 @@ static int ensure_user_key(const provision_env *env, const provision_ops *ops,
             }
         }
 
+        if (create_key) {
+            /*
+             * A key write is now certain, so prove the destination before any
+             * IAM mutation. This is the last possible moment to distinguish a
+             * reuse-only run (no write) from one that mints or rotates; the
+             * caller may already have probed cheaply, which is harmless.
+             */
+            int preflight_rc = ops->credentials_preflight != NULL
+                                   ? ops->credentials_preflight(ud)
+                                   : prod_credentials_preflight(NULL);
+
+            if (preflight_rc != 0) {
+                /* Tell the verb this is local, not an AWS/IAM failure. */
+                rc = PROVISION_LOCAL_CREDENTIALS_ERROR;
+            }
+        }
         if (!create_key) {
             /* Reuse: enforce the exactly-one invariant by removing extras. */
             rc = local_live ? delete_keys_except(ops, ud, admin, user, keys,
                                                  count, local_key)
                             : 0;
-        } else {
+        } else if (rc == 0) {
             iam_key created = {0};
             char *backup = NULL;
 
-            /* Prune-before-create keeps the two-key IAM limit safe. */
-            rc = delete_keys_except(ops, ud, admin, user, keys, count,
-                                    have_local ? local_key : NULL);
+            /*
+             * IAM permits at most two access keys. When the user already holds
+             * two, free exactly one slot before creation while keeping a usable
+             * fallback: prefer the live local key, otherwise preserve the first
+             * listed key. The last valid key is never deleted before the
+             * replacement exists.
+             */
+            if (count >= 2) {
+                const char *fallback = choose_fallback_key(
+                    keys, count, local_key, local_live);
+
+                rc = delete_keys_except(ops, ud, admin, user, keys, count,
+                                        fallback);
+            }
             if (rc == 0) {
                 rc = ops->iam_create_key(ud, admin, user, &created);
             }
             if (rc == 0) {
                 created_count = 1;
+                snprintf(created_id, sizeof created_id, "%s",
+                         created.access_key_id != NULL
+                             ? created.access_key_id
+                             : "");
                 rc = ops->credentials_write(ud, profile, created.access_key_id,
                                             created.secret_access_key, &backup);
+                if (rc != 0) {
+                    /* A local write failure is not an AWS/IAM error. */
+                    rc = PROVISION_LOCAL_CREDENTIALS_ERROR;
+                }
             }
             free(backup);
             ops->iam_key_free(ud, &created);
@@ -777,13 +908,15 @@ static int ensure_user_key(const provision_env *env, const provision_ops *ops,
                                          fresh_key, env->err,
                                          identity_mismatch);
         }
-        /* Under rotation the previous local key is deleted only after the
-         * project identity check passes. */
-        if (rc == 0 && create_key && have_local && local_key != NULL) {
-            rc = ops->iam_delete_key(ud, admin, user, local_key);
-            if (rc == ENOENT) {
-                rc = 0;
-            }
+        /*
+         * Remove every old key only after the replacement is persisted and the
+         * project identity check (if any) passes. Deleting by exclusion rather
+         * than by the local id also removes an old key when the local id was
+         * stale or absent.
+         */
+        if (rc == 0 && create_key) {
+            rc = delete_keys_except(ops, ud, admin, user, keys, count,
+                                    created_id);
         }
     }
 
@@ -933,6 +1066,60 @@ int provision_run(const provision_env *env) {
         }
     }
 
+    /*
+     * Local credentials prerequisite: never delete or mint an IAM key (or
+     * execute the stack change set) unless ~/.aws/credentials can be read and
+     * atomically replaced. Probe every path that may write, including the CI
+     * profile, before CFN. A dry run never writes and never probes.
+     */
+    collect_union(env, &union_cfg);
+    {
+        int may_write = 0;
+
+        if (env->dry_run == 0) {
+            if (env->rotate != 0 || env->rotate_ci != 0) {
+                may_write = 1;
+            } else {
+                char *local_key = NULL;
+                int read_rc = ops->credentials_key_id != NULL
+                                  ? ops->credentials_key_id(ud, project,
+                                                            &local_key)
+                                  : ENOENT;
+
+                may_write = read_rc != 0 || local_key == NULL ||
+                            local_key[0] == '\0';
+                free(local_key);
+            }
+            if (may_write == 0 && union_cfg.has_ci != 0) {
+                char ci_profile[256];
+                char *ci_key = NULL;
+                int read_rc;
+
+                snprintf(ci_profile, sizeof(ci_profile), "%s-ci", project);
+                read_rc = ops->credentials_key_id != NULL
+                              ? ops->credentials_key_id(ud, ci_profile,
+                                                        &ci_key)
+                              : ENOENT;
+                may_write = read_rc != 0 || ci_key == NULL ||
+                            ci_key[0] == '\0';
+                free(ci_key);
+            }
+        }
+        if (may_write) {
+            rc = ops->credentials_preflight != NULL
+                     ? ops->credentials_preflight(ud)
+                     : prod_credentials_preflight(NULL);
+            if (rc != 0) {
+                fprintf(env->err,
+                        "stackctl: cannot read or persist ~/.aws/credentials "
+                        "(%s); refusing to create or delete IAM keys\n",
+                        strerror(rc));
+                free(template_body);
+                return CLI_EXIT_USAGE;
+            }
+        }
+    }
+
     rc = ops->aws_init(ud, "default", &aws);
     if (rc != 0) {
         fprintf(env->err,
@@ -1000,7 +1187,6 @@ int provision_run(const provision_env *env) {
         }
     }
 
-    collect_union(env, &union_cfg);
     /*
      * F5: an existing CiUser output proves the stack had CI enabled. Disabling
      * ENABLE_CI_USER deletes that user and invalidates its access keys, so the
@@ -1076,14 +1262,27 @@ int provision_run(const provision_env *env) {
     }
     if (no_changes != 0) {
         /*
-         * The stack already conforms. Clean up the empty change set and treat
-         * the stack step as a success so the key lifecycle below still runs:
-         * a conforming stack with zero operator keys must still mint them.
+         * The stack already conforms. Clean up the empty change set. A dry run
+         * must stop here: it must never enter the key lifecycle, which can
+         * mint/delete IAM keys and write ~/.aws/credentials. A real run keeps
+         * going because a conforming stack with zero operator keys must still
+         * mint them.
          */
         (void)ops->delete_change_set(ud, client, region, stack,
                                      change_set_name);
         if (prior_review != 0) {
             (void)ops->delete_stack(ud, client, region, stack);
+        }
+        if (env->dry_run != 0) {
+            if (env->json != 0) {
+                report_json(env, stack, change_set_name, 0, 0);
+            } else {
+                fprintf(env->out,
+                        "dry-run: no changes; change set deleted, nothing "
+                        "applied\n");
+            }
+            rc = CLI_EXIT_OK;
+            goto done;
         }
         goto ensure_credentials;
     }
@@ -1205,6 +1404,13 @@ ensure_credentials:
                     ":user/%s\n",
                     project);
             rc = CLI_EXIT_VERIFY;
+            goto done;
+        }
+        if (rc == PROVISION_LOCAL_CREDENTIALS_ERROR) {
+            fprintf(env->err,
+                    "stackctl: cannot read or persist ~/.aws/credentials; "
+                    "fix the file or permissions and re-run provision\n");
+            rc = CLI_EXIT_USAGE;
             goto done;
         }
         if (rc != 0) {

@@ -160,6 +160,15 @@ static int contains_line_break(const char *text) {
     return strchr(text, '\n') != NULL || strchr(text, '\r') != NULL;
 }
 
+static int ini_args_valid(const char *path, const char *section,
+                          const char *key, const char *value) {
+    return path != NULL && section != NULL && key != NULL && value != NULL &&
+           section[0] != '\0' && key[0] != '\0' &&
+           !contains_line_break(section) && !contains_line_break(key) &&
+           !contains_line_break(value) && strchr(section, '[') == NULL &&
+           strchr(section, ']') == NULL;
+}
+
 static int read_all(const char *path, char **out, size_t *out_len,
                     int *existed) {
     int fd = open(path, O_RDONLY);
@@ -469,10 +478,7 @@ int ini_upsert_section(const char *path, const char *section, const char *key,
     if (backup_path_out != NULL) {
         *backup_path_out = NULL;
     }
-    if (path == NULL || section == NULL || key == NULL || secret == NULL ||
-        section[0] == '\0' || key[0] == '\0' || contains_line_break(section) ||
-        contains_line_break(key) || contains_line_break(secret) ||
-        strchr(section, '[') != NULL || strchr(section, ']') != NULL) {
+    if (!ini_args_valid(path, section, key, secret)) {
         return EINVAL;
     }
 
@@ -508,5 +514,66 @@ int ini_upsert_section(const char *path, const char *section, const char *key,
     }
     free(input);
     free(out.data);
+    return 0;
+}
+
+int ini_upsert_pair(const char *path, const char *section, const char *key1,
+                    const char *value1, const char *key2, const char *value2,
+                    char **backup_path_out) {
+    char *input = NULL;
+    size_t input_len = 0;
+    int existed = 0;
+    strbuf first = {0};
+    strbuf second = {0};
+    char *backup = NULL;
+    int rc;
+
+    if (backup_path_out != NULL) {
+        *backup_path_out = NULL;
+    }
+    if (!ini_args_valid(path, section, key1, value1) ||
+        !ini_args_valid(path, section, key2, value2)) {
+        return EINVAL;
+    }
+    rc = read_all(path, &input, &input_len, &existed);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = build_new_content(input, input_len, section, key1, value1, &first);
+    if (rc == 0) {
+        rc = build_new_content(first.data, first.len, section, key2, value2,
+                               &second);
+    }
+    if (rc != 0) {
+        free(input);
+        free(first.data);
+        free(second.data);
+        return rc;
+    }
+    if (existed) {
+        rc = write_backup(path, input, input_len, &backup);
+        if (rc != 0) {
+            free(input);
+            free(first.data);
+            free(second.data);
+            return rc;
+        }
+    }
+    rc = atomic_write(path, second.data != NULL ? second.data : "", second.len);
+    if (rc != 0) {
+        free(backup);
+        free(input);
+        free(first.data);
+        free(second.data);
+        return rc;
+    }
+    if (backup_path_out != NULL) {
+        *backup_path_out = backup;
+    } else {
+        free(backup);
+    }
+    free(input);
+    free(first.data);
+    free(second.data);
     return 0;
 }

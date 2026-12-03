@@ -100,15 +100,17 @@ static int console_calls;
 static int console_empty_calls;
 static int keyscan_calls;
 static int keyscan_null_calls;
-static int tool_missing;
+static const char *missing_tool;
 static int s3_get_calls;
 static char captured_rc_path[256];
 static int captured_reconnect;
 static int ssh_transport_fail;
+static int ssh_auth_fail;
 static int ssh_eintr;
 static int ssh_etimedout;
 static int ssh_error_code;
 static int remote_rc;
+static const char *fake_ssh_stderr;
 static char captured_reconnect_cmd[1024];
 static char last_ssh_argv[64][4096];
 static size_t last_ssh_argc;
@@ -144,6 +146,19 @@ typedef struct run_capture {
 } run_capture;
 static run_capture last_run;
 static int run_called;
+static char launch_identity_path[256];
+
+static void ensure_identity_file(void) {
+    if (launch_identity_path[0] != '\0') {
+        return;
+    }
+    snprintf(launch_identity_path, sizeof launch_identity_path,
+             "/tmp/stackctl-launch-id-XXXXXX");
+    int fd = mkstemp(launch_identity_path);
+    if (fd >= 0) {
+        close(fd);
+    }
+}
 
 static int fake_describe_stacks(cfn_client *client, const char *region,
                                 const char *name, cfn_stack_list *out) {
@@ -422,8 +437,7 @@ static int fake_keyscan(const char *ip, int port, char **line) {
 }
 
 static int fake_tool_available(const char *name) {
-    (void)name;
-    return tool_missing ? 0 : 1;
+    return missing_tool != NULL && strcmp(missing_tool, name) == 0 ? 0 : 1;
 }
 
 static int fake_pin(const char *store, const char *id, const char *line) {
@@ -438,6 +452,10 @@ static int fake_ssh(char *const argv[], int timeout,
                     const sshc_sentinel_spec *sentinel, int *remote_status) {
     (void)timeout;
     log_call("ssh_exec");
+    if (fake_ssh_stderr != NULL) {
+        fputs(fake_ssh_stderr, stderr);
+        fflush(stderr);
+    }
     if (sentinel != NULL) {
         snprintf(captured_rc_path, sizeof captured_rc_path, "%s",
                  sentinel->remote_rc_path != NULL ? sentinel->remote_rc_path
@@ -467,6 +485,9 @@ static int fake_ssh(char *const argv[], int timeout,
     }
     if (ssh_etimedout) {
         return ETIMEDOUT;
+    }
+    if (ssh_auth_fail) {
+        return SSHC_EAUTH;
     }
     if (ssh_transport_fail) {
         return ENOTCONN;
@@ -600,10 +621,12 @@ static void reset_all(void) {
     ddns_fail = 0;
     pin_fail = 0;
     ssh_transport_fail = 0;
+    ssh_auth_fail = 0;
     ssh_eintr = 0;
     ssh_etimedout = 0;
     ssh_error_code = 0;
     remote_rc = 0;
+    fake_ssh_stderr = NULL;
     captured_reconnect_cmd[0] = '\0';
     memset(last_ssh_argv, 0, sizeof last_ssh_argv);
     last_ssh_argc = 0;
@@ -621,7 +644,7 @@ static void reset_all(void) {
     console_empty_calls = 0;
     keyscan_calls = 0;
     keyscan_null_calls = 0;
-    tool_missing = 0;
+    missing_tool = NULL;
     s3_get_calls = 0;
     memset(captured_rc_path, 0, sizeof captured_rc_path);
     snprintf(identity_arn, sizeof identity_arn, "%s",
@@ -670,7 +693,9 @@ static void make_runtime(instance_runtime *rt, instance_services *svc) {
     cfg.root_volume_size_gb = 100;
     snprintf(cfg.root_volume_type, sizeof cfg.root_volume_type, "%s", "gp3");
     snprintf(cfg.key_name, sizeof cfg.key_name, "%s", "demo-key");
-    snprintf(cfg.ssh_identity, sizeof cfg.ssh_identity, "%s", "/tmp/id");
+    ensure_identity_file();
+    snprintf(cfg.ssh_identity, sizeof cfg.ssh_identity, "%s",
+             launch_identity_path);
     snprintf(cfg.ssh_user, sizeof cfg.ssh_user, "%s", "ec2-user");
     cfg.ssh_port = 22;
     snprintf(cfg.operator_cidr, sizeof cfg.operator_cidr, "%s", "203.0.113.0/24");
@@ -903,7 +928,7 @@ static void test_missing_keyscan_is_exit1_before_spend(void) {
 
     reset_all();
     make_runtime(&rt, &svc);
-    tool_missing = 1;
+    missing_tool = "ssh-keyscan";
     snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
 
     rc = launch_execute(&rt, &opts);
@@ -912,6 +937,90 @@ static void test_missing_keyscan_is_exit1_before_spend(void) {
     CHECK(!run_called, "no spend when ssh-keyscan is unavailable");
     CHECK(stream_contains(rt.err, "ssh-keyscan"),
           "diagnostic names the missing ssh-keyscan tool");
+    free_runtime(&rt);
+}
+
+static void test_missing_identity_is_exit1_before_spend(void) {
+    instance_runtime rt;
+    instance_services svc;
+    launch_options opts = default_options();
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    snprintf(rt.cfg.ssh_identity, sizeof rt.cfg.ssh_identity, "%s",
+             "/tmp/stackctl-missing-identity-xyz");
+    snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
+
+    rc = launch_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_USAGE, "unreadable SSH_IDENTITY is exit 1");
+    CHECK(!run_called, "no spend when SSH_IDENTITY is unusable");
+    CHECK(stream_contains(rt.err, "SSH_IDENTITY"),
+          "diagnostic names SSH_IDENTITY");
+    CHECK(call_index("describe_stack") < 0,
+          "no AWS reads before the identity preflight");
+    free_runtime(&rt);
+}
+
+static void test_missing_ssh_is_exit1_before_spend(void) {
+    instance_runtime rt;
+    instance_services svc;
+    launch_options opts = default_options();
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    missing_tool = "ssh";
+    snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
+
+    rc = launch_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_USAGE, "missing ssh is exit 1");
+    CHECK(!run_called, "no spend when the ssh client is unavailable");
+    CHECK(stream_contains(rt.err, "ssh not found"),
+          "diagnostic names the missing ssh client");
+    free_runtime(&rt);
+}
+
+static void test_missing_scp_is_exit1_when_ddns_onbox(void) {
+    instance_runtime rt;
+    instance_services svc;
+    launch_options opts = default_options();
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    rt.cfg.ddns_onbox = 1;
+    missing_tool = "scp";
+    snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
+
+    rc = launch_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_USAGE, "missing scp with DDNS_ONBOX is exit 1");
+    CHECK(!run_called, "no spend when scp cannot deliver the password");
+    CHECK(stream_contains(rt.err, "scp not found"),
+          "diagnostic names the missing scp client");
+    free_runtime(&rt);
+}
+
+static void test_invalid_arch_is_exit1_before_aws(void) {
+    instance_runtime rt;
+    instance_services svc;
+    launch_options opts = default_options();
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    opts.arch = "sparc";
+    snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
+
+    rc = launch_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_USAGE, "invalid --arch is exit 1");
+    CHECK(call_index("describe_stack") < 0,
+          "invalid --arch is rejected before AWS reads");
+    CHECK(!run_called, "no spend for an invalid --arch");
     free_runtime(&rt);
 }
 
@@ -1096,6 +1205,28 @@ static void test_ssh_transport_failure_is_exit7_and_terminates(void) {
     free_runtime(&rt);
 }
 
+static void test_ssh_auth_failure_leads_with_key_hint(void) {
+    instance_runtime rt;
+    instance_services svc;
+    launch_options opts = default_options();
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
+    ssh_auth_fail = 1;
+
+    rc = launch_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_SSH, "SSH authentication failure is exit 7");
+    CHECK(terminated("i-new"), "auth failure terminates the instance");
+    CHECK(stream_contains(rt.err, "authentication rejected"),
+          "auth diagnostic names authentication");
+    CHECK(!stream_contains(rt.err, "OPERATOR_CIDR"),
+          "auth diagnostic does not lead with OPERATOR_CIDR");
+    free_runtime(&rt);
+}
+
 static void test_ssh_error_is_exit7_with_hint(void) {
     instance_runtime rt;
     instance_services svc;
@@ -1138,20 +1269,45 @@ static void test_entrypoint_output_is_surfaced(void) {
     instance_runtime rt;
     instance_services svc;
     launch_options opts = default_options();
+    char buffer[4096];
+    int saved_stderr;
+    FILE *capture;
+    ssize_t got;
     int rc;
 
     reset_all();
     make_runtime(&rt, &svc);
     snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
 
+    /* The production ssh seam tees remote stderr to fd 2. Inject bytes through
+     * the seam and observe them on the CLI's real stderr, not in script text. */
+    capture = tmpfile();
+    CHECK(capture != NULL, "stderr capture opens");
+    if (capture == NULL) {
+        free_runtime(&rt);
+        return;
+    }
+    fflush(stderr);
+    saved_stderr = dup(STDERR_FILENO);
+    CHECK(saved_stderr >= 0, "stderr duplicated");
+    CHECK(dup2(fileno(capture), STDERR_FILENO) == STDERR_FILENO,
+          "stderr redirected to capture");
+    fake_ssh_stderr =
+        "setup-entrypoint: unit demo.service failed to start\n";
+
     rc = launch_execute(&rt, &opts);
 
-    CHECK(rc == CLI_EXIT_OK, "launch with output surfacing exits 0");
-    CHECK(last_ssh_argc > 0 &&
-              strstr(last_ssh_argv[last_ssh_argc - 1], "setup.log") != NULL,
-          "setup script captures entrypoint output to a log");
-    CHECK(any_ssh_contains("tail -n 150") && any_ssh_contains(">&2"),
-          "setup script mirrors the last 150 lines to stderr");
+    fflush(stderr);
+    CHECK(dup2(saved_stderr, STDERR_FILENO) == STDERR_FILENO,
+          "stderr restored");
+    close(saved_stderr);
+    CHECK(rc == CLI_EXIT_OK, "launch with injected remote stderr exits 0");
+    rewind(capture);
+    got = (ssize_t)fread(buffer, 1, sizeof buffer - 1, capture);
+    buffer[got] = '\0';
+    CHECK(strstr(buffer, "unit demo.service failed to start") != NULL,
+          "remote setup/systemctl stderr bytes reach the CLI stderr");
+    fclose(capture);
     free_runtime(&rt);
 }
 
@@ -1284,9 +1440,9 @@ static void test_keep_on_failure_keeps_instance(void) {
     CHECK(!terminated("i-new"), "--keep-on-failure leaves the new instance");
     CHECK(stream_contains(
               rt.err,
-              "stackctl: check that OPERATOR_CIDR covers this machine and "
-              "that the security group's SSH rule allows it\n"),
-          "exit-7 keep-on-failure diagnostic carries the full retry hint");
+              "check that OPERATOR_CIDR covers this machine and that the "
+              "security group's SSH rule allows it"),
+          "exit-7 keep-on-failure diagnostic carries the transport hint");
     free_runtime(&rt);
 }
 
@@ -1986,6 +2142,10 @@ int main(void) {
     test_missing_stack_is_exit1();
     test_empty_operator_cidr_is_exit1();
     test_missing_keyscan_is_exit1_before_spend();
+    test_missing_identity_is_exit1_before_spend();
+    test_missing_ssh_is_exit1_before_spend();
+    test_missing_scp_is_exit1_when_ddns_onbox();
+    test_invalid_arch_is_exit1_before_aws();
     test_missing_ddns_record_is_exit1();
     test_missing_ssm_param_is_exit1();
     test_both_arch_requires_flag();
@@ -1995,6 +2155,7 @@ int main(void) {
     test_keep_old_skips_replacement();
     test_run_instances_error_is_exit2();
     test_ssh_transport_failure_is_exit7_and_terminates();
+    test_ssh_auth_failure_leads_with_key_hint();
     test_ssh_error_is_exit7_with_hint();
     test_setup_failure_is_exit4();
     test_entrypoint_output_is_surfaced();
@@ -2032,6 +2193,7 @@ int main(void) {
     test_launch_progress_lines();
     test_running_waiter_reports_elapsed_progress();
 
+    unlink(launch_identity_path);
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

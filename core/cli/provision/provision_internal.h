@@ -22,6 +22,13 @@
 extern "C" {
 #endif
 
+/*
+ * Distinct local-credential preflight failure. It is outside the errno range
+ * so the verb can map it to CLI_EXIT_USAGE (with a ~/.aws/credentials
+ * diagnostic) instead of the generic AWS exit code.
+ */
+#define PROVISION_LOCAL_CREDENTIALS_ERROR 1000001
+
 typedef struct provision_ops {
     int (*aws_init)(void *ud, const char *profile, aws_ctx **out);
     void (*aws_free)(void *ud, aws_ctx *aws);
@@ -67,6 +74,11 @@ typedef struct provision_ops {
     int (*credentials_key_id)(void *ud, const char *profile, char **out);
     int (*credentials_write)(void *ud, const char *profile, const char *key_id,
                              const char *secret, char **backup_out);
+    /*
+     * Prove the local credentials file can be persisted before any IAM key is
+     * deleted or created. Optional: NULL uses the production $HOME probe.
+     */
+    int (*credentials_preflight)(void *ud);
     /* Retry back-off hook; `attempt` is the 0-based index just failed. */
     void (*retry_pause)(void *ud, int attempt);
     int (*read_template)(void *ud, const char *repo_root, char **body_out);

@@ -61,6 +61,10 @@ typedef struct fake {
     int trace_count;
 
     int provenance_rc;
+    int preflight_local_rc;
+    int preflight_publish_rc;
+    int preflight_local_calls;
+    int preflight_publish_calls;
     char provenance_tag[64];
     int freshness_rc;
     int bucket_rc;
@@ -208,6 +212,29 @@ static const char *fake_param_value(const fake *f, const char *key) {
 /* ------------------------------------------------------------------------- */
 /* Fakes                                                                     */
 /* ------------------------------------------------------------------------- */
+
+static int fake_preflight_local(void *ud, const char *repo_root,
+                                const char *bazel, int require_git,
+                                int require_bazel) {
+    fake *f = ud;
+
+    (void)repo_root;
+    (void)bazel;
+    (void)require_git;
+    (void)require_bazel;
+    f->preflight_local_calls++;
+    return f->preflight_local_rc;
+}
+
+static int fake_preflight_publish(void *ud, const char *repo_root,
+                                  const char *targets) {
+    fake *f = ud;
+
+    (void)repo_root;
+    (void)targets;
+    f->preflight_publish_calls++;
+    return f->preflight_publish_rc;
+}
 
 static int fake_provenance(void *ud, const char *repo_root, int allow_dirty,
                            char *tag, size_t cap) {
@@ -648,6 +675,8 @@ static int fake_delete_stack(void *ud, cfn_client *client, const char *region,
 }
 
 static deploy_ops fake_ops = {
+    .preflight_local = fake_preflight_local,
+    .preflight_publish = fake_preflight_publish,
     .git_provenance = fake_provenance,
     .freshness = fake_freshness,
     .resolve_bucket = fake_bucket,
@@ -1324,6 +1353,64 @@ static void test_publish_failure_is_aws(void) {
     CHECK(trace_count_tag(&f, TRACE_CREATE_CS) == 1,
           "no recording change set after publish failure");
     config_free(cfg);
+}
+
+static int write_capture_bazel_output(const char *path, const char *capture,
+                                      const char *output);
+
+static void test_publish_local_failure_is_freshness(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.stack_present = 1;
+    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.change_count = 1;
+    f.publish_rc = DEPLOY_PUBLISH_LOCAL_ERROR;
+    env = make_env(&f, cfg, &fx);
+    CHECK(deploy_run(&env) == CLI_EXIT_FRESHNESS,
+          "existing-stack local publish failure is a freshness error");
+    CHECK(f.published_count == 1, "publish was attempted");
+    config_free(cfg);
+}
+
+static void test_prod_publish_preflight_rejects_empty_set(void) {
+    char template[] = "/tmp/stackctl-preflight-empty-XXXXXX";
+    char *dir = mkdtemp(template);
+    char bazel_path[PATH_MAX];
+    char capture_path[PATH_MAX];
+    char repo_root[PATH_MAX];
+    FILE *err;
+    int rc;
+
+    CHECK(dir != NULL, "empty preflight fixture dir");
+    if (dir == NULL) {
+        return;
+    }
+    snprintf(bazel_path, sizeof bazel_path, "%s/bazel", dir);
+    snprintf(capture_path, sizeof capture_path, "%s/capture.txt", dir);
+    snprintf(repo_root, sizeof repo_root, "%s/repo", dir);
+    CHECK(mkdir(repo_root, 0700) == 0, "empty preflight repo root created");
+    CHECK(write_capture_bazel_output(bazel_path, capture_path, "") == 0,
+          "empty-output fake bazel writes");
+    err = tmpfile();
+    CHECK(err != NULL, "empty preflight stderr opens");
+    if (err != NULL) {
+        rc = deploy_prod_preflight_publish_for_test(repo_root, bazel_path,
+                                                    "//:tar", err);
+        CHECK(rc == CLI_EXIT_FRESHNESS,
+              "an empty artifact set is rejected as stale/freshness");
+        CHECK(stream_contains(err, "no release artifacts"),
+              "empty-set diagnostic names the missing artifacts");
+        fclose(err);
+    }
+    (void)unlink(capture_path);
+    (void)unlink(bazel_path);
+    (void)rmdir(repo_root);
+    (void)rmdir(dir);
 }
 
 static void test_empty_change_set_skips_execute(void) {
@@ -2740,6 +2827,59 @@ static void test_prod_publish_cquery_uses_set_expr(void) {
     (void)rmdir(dir);
 }
 
+static void test_prod_preflight_artifacts_reused_for_publish(void) {
+    char template[] = "/tmp/stackctl-publish-reuse-XXXXXX";
+    char *dir = mkdtemp(template);
+    char bazel_path[PATH_MAX];
+    char capture_path[PATH_MAX];
+    char repo_root[PATH_MAX];
+    char artifact_path[PATH_MAX];
+    char *captured;
+    char *paths = NULL;
+    int cquery_count = 0;
+    int rc;
+
+    CHECK(dir != NULL, "publish reuse fixture dir");
+    if (dir == NULL) {
+        return;
+    }
+    snprintf(bazel_path, sizeof bazel_path, "%s/bazel", dir);
+    snprintf(capture_path, sizeof capture_path, "%s/capture.txt", dir);
+    snprintf(repo_root, sizeof repo_root, "%s/repo", dir);
+    snprintf(artifact_path, sizeof artifact_path, "%s/release.tar", dir);
+    CHECK(mkdir(repo_root, 0700) == 0, "publish reuse repo root created");
+    write_text(artifact_path, "artifact\n");
+    CHECK(write_capture_bazel_output(bazel_path, capture_path,
+                                     artifact_path) == 0,
+          "publish reuse fake bazel writes");
+
+    rc = deploy_prod_publish_paths_after_preflight_for_test(
+        repo_root, bazel_path, "//:tar", &paths);
+    CHECK(rc == 0, "publish takes the preflight artifact list");
+    CHECK(paths != NULL && strstr(paths, artifact_path) != NULL,
+          "reused artifact list is the validated preflight set");
+    free(paths);
+    captured = read_text_file(capture_path);
+    CHECK(captured != NULL, "publish reuse bazel argv reads");
+    if (captured != NULL) {
+        const char *at = captured;
+
+        while ((at = strstr(at, "ARG:cquery\n")) != NULL) {
+            cquery_count++;
+            at += strlen("ARG:cquery\n");
+        }
+        free(captured);
+    }
+    CHECK(cquery_count == 1,
+          "preflight and publish share a single cquery invocation");
+
+    (void)unlink(artifact_path);
+    (void)unlink(capture_path);
+    (void)unlink(bazel_path);
+    (void)rmdir(repo_root);
+    (void)rmdir(dir);
+}
+
 /*
  * cquery prints workspace-relative paths, but under `bazel run` the binary's
  * cwd is the runfiles tree, not the workspace. The publish path must anchor
@@ -3011,10 +3151,79 @@ static void test_bootstrap_publish_failure_self_heals(void) {
     config_free(cfg);
 }
 
+static void test_local_preflight_fails_before_provenance(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.preflight_local_rc = CLI_EXIT_USAGE;
+    env = make_env(&f, cfg, &fx);
+    CHECK(deploy_run(&env) == CLI_EXIT_USAGE,
+          "local preflight failure is a usage error");
+    CHECK(f.preflight_local_calls == 1, "local preflight ran once");
+    CHECK(trace_index(&f, TRACE_PROVENANCE) < 0,
+          "no provenance after a local preflight failure");
+    CHECK(trace_index(&f, TRACE_AWS_INIT) < 0,
+          "no AWS init after a local preflight failure");
+    config_free(cfg);
+}
+
+static void test_first_deploy_publish_preflight_before_create(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.stack_present = 0;
+    f.change_count = 1;
+    f.preflight_publish_rc = CLI_EXIT_FRESHNESS;
+    env = make_env(&f, cfg, &fx);
+    CHECK(deploy_run(&env) == CLI_EXIT_FRESHNESS,
+          "publish preflight failure keeps its freshness class");
+    CHECK(f.preflight_publish_calls == 1, "publish preflight ran once");
+    CHECK(trace_count_tag(&f, TRACE_CREATE_CS) == 0,
+          "no CREATE change set before publish prerequisites are proven");
+    CHECK(trace_index(&f, TRACE_EXECUTE) < 0,
+          "no stack was created before the publish preflight");
+    CHECK(trace_index(&f, TRACE_PUBLISH) < 0,
+          "no publish attempted after a preflight failure");
+    config_free(cfg);
+}
+
+static void test_existing_deploy_rejects_empty_artifact_set(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.stack_present = 1;
+    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.change_count = 1;
+    f.preflight_publish_rc = CLI_EXIT_FRESHNESS;
+    env = make_env(&f, cfg, &fx);
+    CHECK(deploy_run(&env) == CLI_EXIT_FRESHNESS,
+          "existing-stack empty publish set is a freshness error");
+    CHECK(f.preflight_publish_calls == 1,
+          "existing-stack deploy runs the publish preflight");
+    CHECK(trace_index(&f, TRACE_PUBLISH) < 0,
+          "no publish after an empty-set preflight failure");
+    CHECK(trace_count_tag(&f, TRACE_CREATE_CS) == 0,
+          "no change set before the local publish set is proven");
+    config_free(cfg);
+}
+
 int main(void) {
     test_prod_aws_init_installs_abort_hook();
     test_prod_freshness_builds_valid_bazel_commands();
     test_prod_publish_cquery_uses_set_expr();
+    test_prod_preflight_artifacts_reused_for_publish();
     test_prod_cquery_resolves_paths_against_repo_root();
     test_targets_csv_to_list();
     test_cquery_expr();
@@ -3041,6 +3250,8 @@ int main(void) {
     test_rollback_missing_tag_is_verify();
     test_existing_release_verify_failure_is_verify();
     test_publish_failure_is_aws();
+    test_publish_local_failure_is_freshness();
+    test_prod_publish_preflight_rejects_empty_set();
     test_empty_change_set_skips_execute();
     test_no_changes_redeploy_is_success();
     test_dry_run_is_fully_dry();
@@ -3071,6 +3282,9 @@ int main(void) {
     test_template_override_invalid_aborts_before_aws();
     test_no_override_uses_canonical_template();
     test_ami_params_only_when_pinned();
+    test_local_preflight_fails_before_provenance();
+    test_first_deploy_publish_preflight_before_create();
+    test_existing_deploy_rejects_empty_artifact_set();
 
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

@@ -23,6 +23,8 @@
 
 #define SSHC_KILL_GRACE_SEC 5
 #define SSHC_POLL_MS 50
+/* Classification only needs the head/tail of stderr; forwarding is unlimited. */
+#define SSHC_STDERR_CAPTURE_LIMIT (64u * 1024u)
 
 static sshc_abort_fn abort_hook;
 static void *abort_user;
@@ -301,6 +303,7 @@ typedef struct {
     char *data;
     size_t len;
     size_t cap;
+    size_t limit; /* 0 = unbounded; otherwise retain at most the last `limit` */
 } capture;
 
 static void capture_free(capture *cap) {
@@ -311,10 +314,20 @@ static void capture_free(capture *cap) {
 }
 
 static int capture_append(capture *cap, const char *data, size_t len) {
-    if (cap->len + len + 1 > cap->cap) {
-        size_t want = cap->len + len + 1;
+    size_t keep = len;
+
+    if (cap->limit != 0 && keep > cap->limit) {
+        /* The newest bytes matter most for classification markers. */
+        data += keep - cap->limit;
+        keep = cap->limit;
+    }
+    if (cap->len + keep + 1 > cap->cap) {
+        size_t want = cap->len + keep + 1;
         size_t next = cap->cap == 0 ? 1024 : cap->cap;
 
+        if (cap->limit != 0 && want > cap->limit + 1) {
+            want = cap->limit + 1;
+        }
         while (next < want) {
             if (next > ((size_t)-1) / 2) {
                 return ENOMEM;
@@ -329,8 +342,14 @@ static int capture_append(capture *cap, const char *data, size_t len) {
         cap->data = grown;
         cap->cap = next;
     }
-    memcpy(cap->data + cap->len, data, len);
-    cap->len += len;
+    if (cap->limit != 0 && cap->len + keep > cap->limit) {
+        size_t drop = cap->len + keep - cap->limit;
+
+        memmove(cap->data, cap->data + drop, cap->len - drop);
+        cap->len -= drop;
+    }
+    memcpy(cap->data + cap->len, data, keep);
+    cap->len += keep;
     cap->data[cap->len] = '\0';
     return 0;
 }
@@ -441,6 +460,56 @@ static int drain_pipe(int fd, capture *out) {
     }
 }
 
+/*
+ * Drain a child stderr pipe while forwarding every byte to the CLI's real
+ * stderr. Classification still gets its private copy, but remote setup output,
+ * systemctl errors and scp diagnostics stay visible to the operator.
+ */
+static int drain_pipe_tee(int fd, capture *out) {
+    char chunk[4096];
+    int capture_rc = 0;
+
+    for (;;) {
+        ssize_t got = read(fd, chunk, sizeof chunk);
+
+        if (got > 0) {
+            size_t written = 0;
+
+            /*
+             * Forwarding is independent of classification storage: an append
+             * failure (including the bounded buffer refusing growth) must not
+             * drop or stop the operator-visible stderr stream.
+             */
+            if (capture_rc == 0) {
+                capture_rc = capture_append(out, chunk, (size_t)got);
+            }
+            while (written < (size_t)got) {
+                ssize_t sent = write(STDERR_FILENO, chunk + written,
+                                     (size_t)got - written);
+
+                if (sent < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                written += (size_t)sent;
+            }
+            continue;
+        }
+        if (got == 0) {
+            return capture_rc;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return capture_rc;
+        }
+        return errno;
+    }
+}
+
 static void terminate_group(pid_t pid, int *status) {
     struct timespec grace_start;
     int reaped = 0;
@@ -475,9 +544,24 @@ static void terminate_group(pid_t pid, int *status) {
     }
 }
 
+/*
+ * Report a child-side exec failure to the parent. The exec-status pipe is
+ * close-on-exec, so a successful exec closes it and the parent reads EOF.
+ * Writing the errno before _exit(127) lets the parent distinguish "the local
+ * tool could not be started" from a genuine remote command that exited 127.
+ */
+static void report_exec_failure(int exec_fd, int error) {
+    int saved = error != 0 ? error : ENOEXEC;
+
+    (void)!write(exec_fd, &saved, sizeof saved);
+}
+
 static int run_once(char *const argv[], int timeout_sec, capture *out,
-                    int *status_out, int *timed_out) {
+                    capture *err_out, int *status_out, int *timed_out,
+                    int *exec_errno_out) {
     int pipe_fds[2];
+    int err_pipe_fds[2];
+    int exec_fds[2];
     pid_t child;
     struct timespec start;
     long last_progress_ms = -1;
@@ -487,33 +571,73 @@ static int run_once(char *const argv[], int timeout_sec, capture *out,
 
     *timed_out = 0;
     *status_out = 0;
+    *exec_errno_out = 0;
     if (pipe(pipe_fds) != 0) {
         return errno;
     }
-    child = fork();
-    if (child < 0) {
+    if (pipe(err_pipe_fds) != 0) {
         int rc = errno;
 
         close(pipe_fds[0]);
         close(pipe_fds[1]);
         return rc;
     }
+    if (pipe(exec_fds) != 0) {
+        int rc = errno;
+
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        close(err_pipe_fds[0]);
+        close(err_pipe_fds[1]);
+        return rc;
+    }
+    (void)fcntl(exec_fds[1], F_SETFD, FD_CLOEXEC);
+    child = fork();
+    if (child < 0) {
+        int rc = errno;
+
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        close(err_pipe_fds[0]);
+        close(err_pipe_fds[1]);
+        close(exec_fds[0]);
+        close(exec_fds[1]);
+        return rc;
+    }
     if (child == 0) {
         (void)setpgid(0, 0);
         close(pipe_fds[0]);
-        if (dup2(pipe_fds[1], STDOUT_FILENO) < 0) {
+        close(err_pipe_fds[0]);
+        close(exec_fds[0]);
+        if (dup2(pipe_fds[1], STDOUT_FILENO) < 0 ||
+            dup2(err_pipe_fds[1], STDERR_FILENO) < 0) {
+            report_exec_failure(exec_fds[1], errno);
             _exit(127);
         }
         close(pipe_fds[1]);
+        close(err_pipe_fds[1]);
+        /* Keep OpenSSH's own diagnostics locale-stable for classification.
+         * This is the client environment only; no SendEnv option is added. */
+        (void)setenv("LC_ALL", "C", 1);
         execvp(argv[0], argv);
+        report_exec_failure(exec_fds[1], errno);
         _exit(127);
     }
     close(pipe_fds[1]);
+    close(err_pipe_fds[1]);
+    close(exec_fds[1]);
     {
         int flags = fcntl(pipe_fds[0], F_GETFL, 0);
 
         if (flags >= 0) {
             (void)fcntl(pipe_fds[0], F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+    {
+        int flags = fcntl(err_pipe_fds[0], F_GETFL, 0);
+
+        if (flags >= 0) {
+            (void)fcntl(err_pipe_fds[0], F_SETFL, flags | O_NONBLOCK);
         }
     }
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -523,6 +647,7 @@ static int run_once(char *const argv[], int timeout_sec, capture *out,
         struct timespec now;
 
         (void)drain_pipe(pipe_fds[0], out);
+        (void)drain_pipe_tee(err_pipe_fds[0], err_out);
         waited = waitpid(child, &status, WNOHANG);
         if (waited == child) {
             finished = 1;
@@ -552,44 +677,118 @@ static int run_once(char *const argv[], int timeout_sec, capture *out,
         pfd.revents = 0;
         (void)poll(&pfd, 1, SSHC_POLL_MS);
     }
+    {
+        /* The 4-byte errno write is atomic, but a signal can still interrupt
+         * the read; accumulate exactly one int and ignore an incomplete EOF. */
+        int exec_errno = 0;
+        size_t have = 0;
+        char *at = (char *)&exec_errno;
+
+        while (have < sizeof exec_errno) {
+            ssize_t got = read(exec_fds[0], at + have,
+                               sizeof exec_errno - have);
+
+            if (got > 0) {
+                have += (size_t)got;
+                continue;
+            }
+            if (got == 0) {
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (have == sizeof exec_errno) {
+            *exec_errno_out = exec_errno != 0 ? exec_errno : ENOEXEC;
+        }
+        close(exec_fds[0]);
+    }
     if (aborted) {
         close(pipe_fds[0]);
+        close(err_pipe_fds[0]);
         *status_out = status;
         return EINTR;
     }
     if (!*timed_out) {
         int flags;
 
-        /* Child is gone; unblock and collect whatever remains in the pipe. */
+        /* Child is gone; unblock and collect whatever remains in the pipes. */
         flags = fcntl(pipe_fds[0], F_GETFL, 0);
         if (flags >= 0) {
             (void)fcntl(pipe_fds[0], F_SETFL, flags & ~O_NONBLOCK);
         }
+        flags = fcntl(err_pipe_fds[0], F_GETFL, 0);
+        if (flags >= 0) {
+            (void)fcntl(err_pipe_fds[0], F_SETFL, flags & ~O_NONBLOCK);
+        }
         (void)drain_pipe(pipe_fds[0], out);
+        (void)drain_pipe_tee(err_pipe_fds[0], err_out);
     }
     close(pipe_fds[0]);
+    close(err_pipe_fds[0]);
     *status_out = status;
+    return 0;
+}
+
+/*
+ * True when ssh's own stderr identifies an authentication/key rejection. Used
+ * only to order diagnostics: a 255 with these markers is a local key problem,
+ * not a network path problem.
+ */
+static int stderr_reports_auth(const capture *err) {
+    static const char *const markers[] = {
+        "Permission denied",
+        "Too many authentication failures",
+        "no mutual signature",
+        "Load key",
+        "bad permissions",
+        "UNPROTECTED PRIVATE KEY",
+        "invalid format",
+        "not accessible",
+    };
+
+    if (err == NULL || err->data == NULL) {
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof markers / sizeof markers[0]; i++) {
+        if (strstr(err->data, markers[i]) != NULL) {
+            return 1;
+        }
+    }
     return 0;
 }
 
 int sshc_exec(char *const argv[], int timeout_sec,
               const sshc_sentinel_spec *sentinel, int *remote_rc) {
     capture out = {0};
+    capture err = {.limit = SSHC_STDERR_CAPTURE_LIMIT};
     int status = 0;
     int timed_out = 0;
+    int exec_errno = 0;
     int rc;
     int exit_code;
+    int auth_failed;
 
     if (argv == NULL || argv[0] == NULL || remote_rc == NULL) {
         return EINVAL;
     }
-    rc = run_once(argv, timeout_sec, &out, &status, &timed_out);
+    rc = run_once(argv, timeout_sec, &out, &err, &status, &timed_out,
+                  &exec_errno);
     if (rc != 0) {
         capture_free(&out);
+        capture_free(&err);
         return rc;
+    }
+    if (exec_errno != 0) {
+        capture_free(&out);
+        capture_free(&err);
+        return exec_errno;
     }
     if (timed_out) {
         capture_free(&out);
+        capture_free(&err);
         return ETIMEDOUT;
     }
     if (sentinel != NULL && sentinel->prefix != NULL &&
@@ -599,6 +798,7 @@ int sshc_exec(char *const argv[], int timeout_sec,
         if (parse_prefixed(&out, sentinel->prefix, &value)) {
             *remote_rc = value;
             capture_free(&out);
+            capture_free(&err);
             return 0;
         }
     }
@@ -609,35 +809,53 @@ int sshc_exec(char *const argv[], int timeout_sec,
     } else {
         exit_code = 1;
     }
+    auth_failed = stderr_reports_auth(&err);
     if (exit_code == 255) {
         if (sentinel != NULL && sentinel->reconnect_argv != NULL &&
             sentinel->reconnect_argv[0] != NULL) {
             capture reconnect = {0};
+            capture reconnect_err = {.limit = SSHC_STDERR_CAPTURE_LIMIT};
             int reconnect_status = 0;
             int reconnect_timed_out = 0;
+            int reconnect_exec_errno = 0;
             int value = 0;
 
             rc = run_once(sentinel->reconnect_argv, timeout_sec, &reconnect,
-                          &reconnect_status, &reconnect_timed_out);
+                          &reconnect_err, &reconnect_status,
+                          &reconnect_timed_out, &reconnect_exec_errno);
+            if (reconnect_exec_errno != 0) {
+                capture_free(&reconnect);
+                capture_free(&reconnect_err);
+                capture_free(&out);
+                capture_free(&err);
+                return reconnect_exec_errno;
+            }
             if (rc == 0 && !reconnect_timed_out &&
                 parse_decimal(&reconnect, &value)) {
                 *remote_rc = value;
                 capture_free(&reconnect);
+                capture_free(&reconnect_err);
                 capture_free(&out);
+                capture_free(&err);
                 return 0;
             }
             capture_free(&reconnect);
+            capture_free(&reconnect_err);
             if (rc != 0) {
                 capture_free(&out);
+                capture_free(&err);
                 return rc;
             }
             capture_free(&out);
-            return ENOTCONN;
+            capture_free(&err);
+            return auth_failed ? SSHC_EAUTH : ENOTCONN;
         }
         capture_free(&out);
-        return ENOTCONN;
+        capture_free(&err);
+        return auth_failed ? SSHC_EAUTH : ENOTCONN;
     }
     *remote_rc = exit_code;
     capture_free(&out);
+    capture_free(&err);
     return 0;
 }

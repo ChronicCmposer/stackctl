@@ -10,9 +10,11 @@
 #include "ssh.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures;
 
@@ -209,6 +211,124 @@ static void test_reconnect(void) {
     CHECK(remote_rc == 42, "reconnect reads the remote rc value");
 }
 
+static void test_auth_classification(void) {
+    int remote_rc = -1;
+    char *auth[] = {"/bin/sh", "-c",
+                    "printf 'Permission denied (publickey).\\n' >&2; exit 255",
+                    NULL};
+    char *bad_permissions[] =
+        {"/bin/sh", "-c",
+         "printf 'Load key \"/k\": bad permissions\\n' >&2; exit 255", NULL};
+    char *transport[] =
+        {"/bin/sh", "-c",
+         "printf 'ssh: connect to host x port 22: Connection refused\\n' >&2; "
+         "exit 255",
+         NULL};
+
+    CHECK(sshc_exec(auth, 10, NULL, &remote_rc) == SSHC_EAUTH,
+          "Permission denied is classified as authentication failure");
+    CHECK(sshc_exec(bad_permissions, 10, NULL, &remote_rc) == SSHC_EAUTH,
+          "unreadable/overshared key is classified as authentication failure");
+    CHECK(sshc_exec(transport, 10, NULL, &remote_rc) == ENOTCONN,
+          "connection refused stays a transport failure");
+}
+
+static void test_remote_stderr_reaches_cli_stderr(void) {
+    char template[] = "/tmp/stackctl-ssh-stderr-XXXXXX";
+    char buffer[4096];
+    int capture_fd = mkstemp(template);
+    int saved_stderr;
+    ssize_t got;
+    int remote_rc = -1;
+    char *cmd[] = {"/bin/sh", "-c",
+                   "printf 'remote-setup-diagnostic\\n' >&2; exit 0", NULL};
+
+    CHECK(capture_fd >= 0, "stderr capture file created");
+    if (capture_fd < 0) {
+        return;
+    }
+    fflush(stderr);
+    saved_stderr = dup(STDERR_FILENO);
+    CHECK(saved_stderr >= 0, "stderr duplicated");
+    CHECK(dup2(capture_fd, STDERR_FILENO) == STDERR_FILENO,
+          "stderr redirected to the capture file");
+    CHECK(sshc_exec(cmd, 10, NULL, &remote_rc) == 0,
+          "remote command with stderr succeeds");
+    fflush(stderr);
+    CHECK(dup2(saved_stderr, STDERR_FILENO) == STDERR_FILENO,
+          "stderr restored");
+    close(saved_stderr);
+    CHECK(lseek(capture_fd, 0, SEEK_SET) == 0, "capture rewinds");
+    got = read(capture_fd, buffer, sizeof buffer - 1);
+    if (got < 0) {
+        got = 0;
+    }
+    buffer[got] = '\0';
+    CHECK(strstr(buffer, "remote-setup-diagnostic") != NULL,
+          "remote child stderr bytes reach the CLI stderr");
+    close(capture_fd);
+    (void)unlink(template);
+}
+
+static void test_large_stderr_is_forwarded_and_classified(void) {
+    char template[] = "/tmp/stackctl-ssh-large-stderr-XXXXXX";
+    int capture_fd = mkstemp(template);
+    int saved_stderr;
+    int remote_rc = 0;
+    char *argv[] = {
+        "/bin/sh", "-c",
+        "i=0; while [ $i -lt 8192 ]; do "
+        "printf 'xxxxxxxxxxxxxxxx' >&2; i=$((i+1)); done; "
+        "printf 'Permission denied (publickey).\\n' >&2; exit 255",
+        NULL,
+    };
+    off_t forwarded;
+
+    CHECK(capture_fd >= 0, "large stderr capture file created");
+    if (capture_fd < 0) {
+        return;
+    }
+    fflush(stderr);
+    saved_stderr = dup(STDERR_FILENO);
+    CHECK(saved_stderr >= 0, "large stderr duplicated");
+    CHECK(dup2(capture_fd, STDERR_FILENO) == STDERR_FILENO,
+          "large stderr redirected to the capture file");
+    CHECK(sshc_exec(argv, 30, NULL, &remote_rc) == SSHC_EAUTH,
+          "large stderr is still classified after bounding the copy");
+    fflush(stderr);
+    CHECK(dup2(saved_stderr, STDERR_FILENO) == STDERR_FILENO,
+          "large stderr restored");
+    close(saved_stderr);
+    forwarded = lseek(capture_fd, 0, SEEK_END);
+    CHECK(forwarded >= 131072,
+          "all large stderr bytes are forwarded to the CLI stderr");
+    close(capture_fd);
+    (void)unlink(template);
+}
+
+static void test_auth_classification_forces_c_locale(void) {
+    const char *old_locale = getenv("LC_ALL");
+    char *saved = old_locale != NULL ? strdup(old_locale) : NULL;
+    int remote_rc = -1;
+    char *cmd[] = {
+        "/bin/sh", "-c",
+        "if [ \"$LC_ALL\" = C ]; then "
+        "printf 'Permission denied (publickey).\\n' >&2; exit 255; "
+        "else printf 'refusee\\n' >&2; exit 255; fi",
+        NULL};
+
+    CHECK(setenv("LC_ALL", "fr_FR.UTF-8", 1) == 0,
+          "parent locale set to a non-C locale");
+    CHECK(sshc_exec(cmd, 10, NULL, &remote_rc) == SSHC_EAUTH,
+          "auth classification works with LC_ALL forced to C for ssh");
+    if (saved != NULL) {
+        (void)setenv("LC_ALL", saved, 1);
+        free(saved);
+    } else {
+        (void)unsetenv("LC_ALL");
+    }
+}
+
 static void test_timeout(void) {
     sshc_sentinel_spec spec = {.prefix = "STACKCTL_RC="};
     int remote_rc = -1;
@@ -298,13 +418,29 @@ static void test_progress_hook(void) {
     sshc_set_progress_hook(NULL, NULL, 0);
 }
 
+static void test_local_exec_failure_is_not_remote_127(void) {
+    int remote_rc = -1;
+    char *missing[] = {"/tmp/stackctl-definitely-missing-tool-xyz", NULL};
+
+    /* A tool that cannot be exec'd must surface as a local errno, never as a
+     * remote command exiting 127. */
+    CHECK(sshc_exec(missing, 10, NULL, &remote_rc) == ENOENT,
+          "missing executable returns ENOENT");
+    CHECK(remote_rc == -1, "missing executable leaves the remote status unset");
+}
+
 int main(void) {
     test_golden_argv();
     test_sentinel();
     test_reconnect();
+    test_auth_classification();
+    test_auth_classification_forces_c_locale();
+    test_large_stderr_is_forwarded_and_classified();
+    test_remote_stderr_reaches_cli_stderr();
     test_timeout();
     test_abort_hook();
     test_progress_hook();
+    test_local_exec_failure_is_not_remote_127();
 
     if (failures != 0) {
         fprintf(stderr, "ssh_test: %d failure(s)\n", failures);

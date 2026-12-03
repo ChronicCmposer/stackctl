@@ -14,12 +14,15 @@
  * Error model (CONTRACT.md): 0 on success, else a non-zero errno-style code.
  * sshc_exec() returns 0 for any completed remote execution and reports the
  * remote status through *remote_rc; ENOTCONN means the transport failed and the
- * remote status is unknown.
+ * remote status is unknown. A local exec failure (for example the tool is not
+ * on PATH) is returned as its errno-style code (typically ENOENT), so callers
+ * never confuse it with a remote command that exited 127.
  */
 
 #ifndef STACKCTL_SSH_H
 #define STACKCTL_SSH_H
 
+#include <errno.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -114,6 +117,15 @@ void sshc_set_progress_hook(sshc_progress_fn fn, void *user, int interval_sec);
  */
 int sshc_exec(char *const argv[], int timeout_sec,
               const sshc_sentinel_spec *sentinel, int *remote_rc);
+
+/*
+ * sshc_exec() classification for an SSH exit 255 whose stderr identifies an
+ * authentication/key rejection (for example "Permission denied (publickey)"),
+ * as opposed to a transport failure (ENOTCONN). Distinct from the local exec
+ * errno values (ENOENT/ENOEXEC/EACCES) so callers can lead with the local key
+ * diagnostic instead of the OPERATOR_CIDR hint.
+ */
+#define SSHC_EAUTH EKEYREJECTED
 
 #ifdef __cplusplus
 }

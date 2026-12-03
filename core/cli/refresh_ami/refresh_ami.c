@@ -448,6 +448,60 @@ static int target_paths(const refresh_ami_env *env, char *local, size_t local_ca
     return 0;
 }
 
+/*
+ * Prove a target file can be replaced atomically: resolve it and create+unlink
+ * a same-directory temp file, exactly as write_atomic() will. Returns 0 or an
+ * errno-style code.
+ */
+static int probe_writable(const char *path) {
+    char *real = realpath(path, NULL);
+    char dir[PATH_MAX];
+    char probe[PATH_MAX];
+    char *slash;
+    int fd;
+    int rc;
+
+    if (real == NULL) {
+        return errno != 0 ? errno : ENOENT;
+    }
+    snprintf(dir, sizeof dir, "%s", real);
+    free(real);
+    slash = strrchr(dir, '/');
+    if (slash == NULL) {
+        return EINVAL;
+    }
+    *slash = '\0';
+    rc = snprintf(probe, sizeof probe, "%s/.stackctl-probe-XXXXXX", dir);
+    if (rc < 0 || (size_t)rc >= sizeof probe) {
+        return ENAMETOOLONG;
+    }
+    fd = mkstemp(probe);
+    if (fd < 0) {
+        return errno != 0 ? errno : EIO;
+    }
+    if (close(fd) != 0) {
+        rc = errno != 0 ? errno : EIO;
+        (void)unlink(probe);
+        return rc;
+    }
+    if (unlink(probe) != 0) {
+        return errno != 0 ? errno : EIO;
+    }
+    return 0;
+}
+
+static int probe_target(const refresh_ami_env *env, const char *path) {
+    const refresh_ami_file_ops *ops = env->file_ops != NULL
+                                          ? env->file_ops
+                                          : test_file_ops;
+
+    if (ops != NULL && ops->probe_writable != NULL) {
+        return ops->probe_writable(
+            env->file_ud != NULL ? env->file_ud : test_file_ud, path);
+    }
+    return probe_writable(path);
+}
+
 static void report_json(const refresh_ami_env *env, const char *local,
                         const char *example, int write_ok) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -536,23 +590,6 @@ int refresh_ami_run(const refresh_ami_env *env) {
                     pins[pin_count].ssm_key);
             return CLI_EXIT_USAGE;
         }
-        /* F3: assert the caller identity before the first SSM GetParameter. */
-        if (!identity_asserted) {
-            if (ops->assert_identity != NULL) {
-                rc = ops->assert_identity(ops_ud, env->profile);
-                if (rc != 0) {
-                    return rc;
-                }
-            }
-            identity_asserted = 1;
-        }
-        rc = ops->resolve_parameter(ops_ud, env->profile, env->region, ssm_name,
-                                    &pins[pin_count].value);
-        if (rc != 0) {
-            fprintf(env->err, "stackctl: cannot resolve %s: %s\n", ssm_name,
-                    rc == ENOENT ? "parameter not found" : "AWS error");
-            return rc == ENOENT ? CLI_EXIT_USAGE : CLI_EXIT_AWS;
-        }
         pin_count++;
     }
     if (pin_count == 0) {
@@ -560,8 +597,28 @@ int refresh_ami_run(const refresh_ami_env *env) {
         return CLI_EXIT_USAGE;
     }
 
+    /*
+     * Resolve and validate every local target before the first identity/SSM
+     * call: a missing file, missing key or unwritable target is a local usage
+     * failure and must not cost AWS round-trips. A dry run never writes, so it
+     * only validates presence/keys and skips the write probe entirely.
+     */
     if (target_paths(env, local, sizeof(local), example, sizeof(example)) != 0) {
         return CLI_EXIT_USAGE;
+    }
+    if (env->dry_run == 0) {
+        rc = probe_target(env, local);
+        if (rc != 0) {
+            fprintf(env->err, "stackctl: cannot write %s: %s\n", local,
+                    strerror(rc));
+            return CLI_EXIT_USAGE;
+        }
+        rc = probe_target(env, example);
+        if (rc != 0) {
+            fprintf(env->err, "stackctl: cannot write %s: %s\n", example,
+                    strerror(rc));
+            return CLI_EXIT_USAGE;
+        }
     }
 
     rc = read_file(env, local, &local_text, &local_len);
@@ -593,6 +650,29 @@ int refresh_ami_run(const refresh_ami_env *env) {
             fprintf(env->err, "stackctl: %s is missing %s\n", example,
                     pins[i].pin_key);
             rc = CLI_EXIT_USAGE;
+            goto done;
+        }
+    }
+
+    /* Now (and only now) assert identity and resolve each SSM float. */
+    for (size_t i = 0; i < pin_count; i++) {
+        const char *ssm_name = config_get(env->cfg, pins[i].ssm_key);
+
+        if (!identity_asserted) {
+            if (ops->assert_identity != NULL) {
+                rc = ops->assert_identity(ops_ud, env->profile);
+                if (rc != 0) {
+                    goto done;
+                }
+            }
+            identity_asserted = 1;
+        }
+        rc = ops->resolve_parameter(ops_ud, env->profile, env->region, ssm_name,
+                                    &pins[i].value);
+        if (rc != 0) {
+            fprintf(env->err, "stackctl: cannot resolve %s: %s\n", ssm_name,
+                    rc == ENOENT ? "parameter not found" : "AWS error");
+            rc = rc == ENOENT ? CLI_EXIT_USAGE : CLI_EXIT_AWS;
             goto done;
         }
     }

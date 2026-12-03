@@ -80,10 +80,15 @@ typedef struct fake {
     int key_create_rc;
     int delete_rc;
     int write_rc;
+    int cred_read_rc;
+    int preflight_rc;
+    int preflight_calls;
     int op_key_count;
     char op_key_ids[4][64];
+    char op_key_status[4][32];
     int ci_key_count;
     char ci_key_ids[4][64];
+    char ci_key_status[4][32];
     int have_local_op;
     char local_op_key[64];
     int have_local_ci;
@@ -383,9 +388,11 @@ static int fake_iam_list(void *ud, aws_ctx *ctx, const char *user,
     }
     for (int i = 0; i < count; i++) {
         const char *id = is_ci ? f->ci_key_ids[i] : f->op_key_ids[i];
+        const char *status = is_ci ? f->ci_key_status[i] : f->op_key_status[i];
+
         (*out)[i].user_name = strdup(is_ci ? "demo-ci" : "demo");
         (*out)[i].access_key_id = strdup(id);
-        (*out)[i].status = strdup("Active");
+        (*out)[i].status = strdup(status[0] != '\0' ? status : "Active");
     }
     *out_count = (size_t)count;
     return 0;
@@ -453,12 +460,22 @@ static int fake_credentials_key_id(void *ud, const char *profile, char **out) {
 
     trace(f, TRACE_CRED_READ);
     *out = NULL;
+    if (f->cred_read_rc != 0) {
+        return f->cred_read_rc;
+    }
     if (is_ci && f->have_local_ci) {
         *out = strdup(f->local_ci_key);
     } else if (!is_ci && f->have_local_op) {
         *out = strdup(f->local_op_key);
     }
     return 0;
+}
+
+static int fake_credentials_preflight(void *ud) {
+    fake *f = ud;
+
+    f->preflight_calls++;
+    return f->preflight_rc;
 }
 
 static int fake_credentials_write(void *ud, const char *profile,
@@ -560,6 +577,7 @@ static const provision_ops fake_ops = {
     .iam_keys_free = fake_iam_keys_free,
     .credentials_key_id = fake_credentials_key_id,
     .credentials_write = fake_credentials_write,
+    .credentials_preflight = fake_credentials_preflight,
     .retry_pause = fake_retry_pause,
     .read_template = fake_template,
 };
@@ -1054,6 +1072,38 @@ static void test_conforming_stack_still_runs_key_lifecycle(void) {
     config_free(cfg);
 }
 
+static void test_dry_run_no_changes_touches_no_keys_or_credentials(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    provision_env env;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.stack_present = 1;
+    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.wait_cs_no_changes = 1;
+    f.change_count = 0;
+    env = make_env(&f, cfg, &fx);
+    env.dry_run = 1;
+    CHECK(provision_run(&env) == CLI_EXIT_OK, "dry-run no-changes succeeds");
+    CHECK(f.executed == 0, "dry-run no-changes never executes");
+    CHECK(f.deleted_change_sets == 1, "dry-run deletes its change set");
+    CHECK(trace_index(&f, TRACE_LIST) < 0,
+          "no IAM ListAccessKeys on dry-run no-changes");
+    CHECK(trace_index(&f, TRACE_CREATE_KEY) < 0,
+          "no IAM CreateAccessKey on dry-run no-changes");
+    CHECK(trace_index(&f, TRACE_DELETE_KEY) < 0,
+          "no IAM DeleteAccessKey on dry-run no-changes");
+    CHECK(trace_index(&f, TRACE_WRITE_CRED) < 0,
+          "no credentials write on dry-run no-changes");
+    CHECK(f.create_count == 0 && f.delete_count == 0 && f.write_count == 0,
+          "dry-run no-changes performs zero key/credential mutation");
+    CHECK(f.preflight_calls == 0,
+          "dry-run no-changes never probes the credentials target");
+    config_free(cfg);
+}
+
 static void test_execute_failure_is_aws(void) {
     fixture fx;
     fake f = {0};
@@ -1394,17 +1444,177 @@ static void test_keys_prune_before_create_and_rotate(void) {
               "rotation succeeds");
     }
     CHECK(f.create_count == 1, "one operator key minted");
-    CHECK(f.delete_count == 2, "extra pruned, old deleted after verify");
+    CHECK(f.delete_count == 3, "extra pruned, every old key removed after verify");
     CHECK(strcmp(f.deleted_ids[0], "AKIAEXTRA") == 0,
-          "extra pruned before create");
+          "extra pruned before create (fallback local key kept)");
     CHECK(strcmp(f.deleted_ids[1], "AKIAOLD") == 0,
-          "previous local key deleted last");
+          "previous local key deleted after verify");
     CHECK(trace_index(&f, TRACE_DELETE_KEY) < trace_index(&f, TRACE_CREATE_KEY),
           "prune-before-create");
     CHECK(trace_index(&f, TRACE_CREATE_KEY) < trace_index(&f, TRACE_IDENTITY),
           "identity after create");
     CHECK(f.write_count == 1, "operator profile written");
     CHECK(strcmp(f.written_key, "AKIANEW1") == 0, "new key id written");
+    config_free(cfg);
+}
+
+static void test_keys_two_keys_no_local_preserves_fallback(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    int deletes_before_create;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.op_key_count = 2;
+    snprintf(f.op_key_ids[0], sizeof f.op_key_ids[0], "AKIAKEEP");
+    snprintf(f.op_key_ids[1], sizeof f.op_key_ids[1], "AKIADROP");
+    f.have_local_op = 0;
+    f.ci_key_count = 1;
+    snprintf(f.ci_key_ids[0], sizeof f.ci_key_ids[0], "AKIACIOLD");
+    f.have_local_ci = 1;
+    snprintf(f.local_ci_key, sizeof f.local_ci_key, "AKIACIOLD");
+    {
+        provision_env env = make_env(&f, cfg, &fx);
+        int mismatch = 0;
+
+        env.rotate = 1;
+        CHECK(provision_ensure_keys(&env, &fake_ops, &f, (aws_ctx *)&f,
+                                    &mismatch) == 0,
+              "two-key rotation with no local key succeeds");
+    }
+    deletes_before_create = 0;
+    for (int i = 0; i < f.trace_count; i++) {
+        if (f.trace[i] == TRACE_DELETE_KEY &&
+            i < trace_index(&f, TRACE_CREATE_KEY)) {
+            deletes_before_create++;
+        }
+    }
+    CHECK(deletes_before_create == 1,
+          "only one key is deleted before the replacement is created");
+    CHECK(strcmp(f.deleted_ids[0], "AKIADROP") == 0,
+          "the fallback key is not the one pre-deleted");
+    CHECK(f.create_count == 1, "one replacement minted");
+    CHECK(f.write_count == 1, "replacement persisted");
+    CHECK(f.delete_count == 3, "both old keys removed after persistence");
+    CHECK(strcmp(f.deleted_ids[1], "AKIAKEEP") == 0,
+          "the preserved fallback is removed last");
+    CHECK(strcmp(f.written_key, "AKIANEW1") == 0, "new key id written");
+    config_free(cfg);
+}
+
+static void test_keys_mixed_status_preserves_active_on_write_failure(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.op_key_count = 2;
+    snprintf(f.op_key_ids[0], sizeof f.op_key_ids[0], "AKIAINACTIVE");
+    snprintf(f.op_key_status[0], sizeof f.op_key_status[0], "Inactive");
+    snprintf(f.op_key_ids[1], sizeof f.op_key_ids[1], "AKIAACTIVE");
+    snprintf(f.op_key_status[1], sizeof f.op_key_status[1], "Active");
+    f.have_local_op = 0;
+    f.write_rc = EIO;
+    f.ci_key_count = 1;
+    snprintf(f.ci_key_ids[0], sizeof f.ci_key_ids[0], "AKIACIOLD");
+    f.have_local_ci = 1;
+    snprintf(f.local_ci_key, sizeof f.local_ci_key, "AKIACIOLD");
+    {
+        provision_env env = make_env(&f, cfg, &fx);
+        int mismatch = 0;
+
+        env.rotate = 1;
+        CHECK(provision_ensure_keys(&env, &fake_ops, &f, (aws_ctx *)&f,
+                                    &mismatch) ==
+                  PROVISION_LOCAL_CREDENTIALS_ERROR,
+              "mixed-status write failure is tagged local");
+    }
+    CHECK(f.delete_count == 1, "exactly one slot is freed before create");
+    CHECK(strcmp(f.deleted_ids[0], "AKIAINACTIVE") == 0,
+          "the Inactive key is deleted first");
+    CHECK(f.create_count == 1, "replacement key minted");
+    CHECK(f.write_count == 1, "replacement write attempted");
+    {
+        int active_deleted = 0;
+
+        for (int i = 0; i < f.delete_count; i++) {
+            if (strcmp(f.deleted_ids[i], "AKIAACTIVE") == 0) {
+                active_deleted = 1;
+            }
+        }
+        CHECK(!active_deleted, "the only Active key survives a failed write");
+    }
+    config_free(cfg);
+}
+
+static void test_keys_stale_local_removes_old_iam_key(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    int saw_old = 0;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.op_key_count = 1;
+    snprintf(f.op_key_ids[0], sizeof f.op_key_ids[0], "AKIAOLD");
+    f.have_local_op = 1;
+    snprintf(f.local_op_key, sizeof f.local_op_key, "AKIAGONE");
+    f.ci_key_count = 1;
+    snprintf(f.ci_key_ids[0], sizeof f.ci_key_ids[0], "AKIACIOLD");
+    f.have_local_ci = 1;
+    snprintf(f.local_ci_key, sizeof f.local_ci_key, "AKIACIOLD");
+    {
+        provision_env env = make_env(&f, cfg, &fx);
+        int mismatch = 0;
+
+        env.rotate = 1;
+        CHECK(provision_ensure_keys(&env, &fake_ops, &f, (aws_ctx *)&f,
+                                    &mismatch) == 0,
+              "rotation with a stale local id succeeds");
+    }
+    for (int i = 0; i < f.delete_count; i++) {
+        if (strcmp(f.deleted_ids[i], "AKIAOLD") == 0) {
+            saw_old = 1;
+        }
+    }
+    CHECK(saw_old, "the real old IAM key is deleted, not just the stale id");
+    CHECK(f.delete_count == 1, "exactly one old IAM key removed");
+    CHECK(strcmp(f.written_key, "AKIANEW1") == 0, "new key id written");
+    config_free(cfg);
+}
+
+static void test_keys_two_key_write_failure_keeps_fallback(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.op_key_count = 2;
+    snprintf(f.op_key_ids[0], sizeof f.op_key_ids[0], "AKIAKEEP");
+    snprintf(f.op_key_ids[1], sizeof f.op_key_ids[1], "AKIADROP");
+    f.have_local_op = 0;
+    f.write_rc = EIO;
+    f.ci_key_count = 1;
+    snprintf(f.ci_key_ids[0], sizeof f.ci_key_ids[0], "AKIACIOLD");
+    f.have_local_ci = 1;
+    snprintf(f.local_ci_key, sizeof f.local_ci_key, "AKIACIOLD");
+    {
+        provision_env env = make_env(&f, cfg, &fx);
+        int mismatch = 0;
+
+        env.rotate = 1;
+        CHECK(provision_ensure_keys(&env, &fake_ops, &f, (aws_ctx *)&f,
+                                    &mismatch) ==
+                  PROVISION_LOCAL_CREDENTIALS_ERROR,
+              "two-key write failure is tagged local");
+    }
+    CHECK(f.delete_count == 1, "only the one pre-delete slot is freed");
+    CHECK(strcmp(f.deleted_ids[0], "AKIADROP") == 0,
+          "the fallback key is preserved after a failed write");
+    CHECK(f.create_count == 1, "replacement key minted before the write");
     config_free(cfg);
 }
 
@@ -1775,6 +1985,245 @@ static void test_ci_real_output_disabled_warns(void) {
     config_free(cfg);
 }
 
+static void test_credentials_preflight_fails_before_aws(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    provision_env env;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.stack_present = 0;
+    f.change_count = 1;
+    f.preflight_rc = EACCES;
+    env = make_env(&f, cfg, &fx);
+    CHECK(provision_run(&env) == CLI_EXIT_USAGE,
+          "unwritable credentials is a usage error");
+    CHECK(f.preflight_calls == 1, "credentials preflight ran once");
+    CHECK(trace_index(&f, TRACE_AWS_INIT) < 0,
+          "no AWS init before the credentials preflight");
+    CHECK(f.executed == 0, "no change set executed");
+    CHECK(f.create_count == 0, "no IAM key created");
+    CHECK(f.delete_count == 0, "no IAM key deleted");
+    CHECK(f.write_count == 0, "no credentials write attempted");
+    config_free(cfg);
+}
+
+static void test_dry_run_skips_credentials_preflight(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    provision_env env;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.stack_present = 0;
+    f.change_count = 2;
+    f.preflight_rc = EACCES;
+    env = make_env(&f, cfg, &fx);
+    env.dry_run = 1;
+    CHECK(provision_run(&env) == CLI_EXIT_OK,
+          "dry-run ignores an unwritable credentials target");
+    CHECK(f.preflight_calls == 0, "dry-run never probes the credentials target");
+    CHECK(f.create_count == 0 && f.delete_count == 0 && f.write_count == 0,
+          "dry-run performs no key mutation");
+    config_free(cfg);
+}
+
+static void test_late_credentials_preflight_maps_to_usage(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    provision_env env;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.stack_present = 1;
+    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.wait_cs_no_changes = 1;
+    f.change_count = 0;
+    f.op_key_count = 1;
+    snprintf(f.op_key_ids[0], sizeof f.op_key_ids[0], "AKIAOLD");
+    f.have_local_op = 1;
+    snprintf(f.local_op_key, sizeof f.local_op_key, "AKIAGONE");
+    f.preflight_rc = EACCES;
+    env = make_env(&f, cfg, &fx);
+    CHECK(provision_run(&env) == CLI_EXIT_USAGE,
+          "late local preflight failure is a usage error");
+    CHECK(f.preflight_calls == 1, "late credentials preflight ran once");
+    CHECK(f.create_count == 0, "no IAM key minted after the preflight failure");
+    CHECK(f.write_count == 0, "no credentials write after the preflight failure");
+    config_free(cfg);
+}
+
+static void test_unreadable_credentials_fail_before_aws(void) {
+    char template[] = "/tmp/stackctl-cred-read-XXXXXX";
+    char *home = mkdtemp(template);
+    char aws_dir[PATH_MAX];
+    char creds[PATH_MAX];
+    char *old_home = NULL;
+    const char *home_env = getenv("HOME");
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    provision_env env;
+    provision_ops production_probe = fake_ops;
+    int rc;
+
+    CHECK(home != NULL, "unreadable-credentials fixture dir");
+    if (home == NULL) {
+        return;
+    }
+    if (home_env != NULL) {
+        old_home = strdup(home_env);
+    }
+    snprintf(aws_dir, sizeof aws_dir, "%s/.aws", home);
+    snprintf(creds, sizeof creds, "%s/credentials", aws_dir);
+    CHECK(mkdir(aws_dir, 0700) == 0, "credentials directory created");
+    {
+        FILE *file = fopen(creds, "w");
+
+        CHECK(file != NULL, "credentials fixture file opens");
+        if (file != NULL) {
+            fputs("[demo]\naws_access_key_id = OLD\n", file);
+            fclose(file);
+        }
+    }
+    CHECK(chmod(creds, 0000) == 0, "credentials file made unreadable");
+    CHECK(setenv("HOME", home, 1) == 0, "HOME points at the fixture");
+
+    production_probe.credentials_preflight = NULL;
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.stack_present = 0;
+    f.change_count = 1;
+    env = make_env(&f, cfg, &fx);
+    env.ops = &production_probe;
+    env.ops_ud = &f;
+    rc = provision_run(&env);
+    CHECK(rc == CLI_EXIT_USAGE,
+          "unreadable credentials file is a usage error");
+    CHECK(trace_index(&f, TRACE_AWS_INIT) < 0,
+          "no AWS init before the unreadable-credentials refusal");
+    CHECK(f.create_count == 0 && f.delete_count == 0 && f.write_count == 0,
+          "no key/credential mutation after the refusal");
+
+    (void)chmod(creds, 0600);
+    if (old_home != NULL) {
+        (void)setenv("HOME", old_home, 1);
+    } else {
+        (void)unsetenv("HOME");
+    }
+    free(old_home);
+    config_free(cfg);
+    (void)unlink(creds);
+    (void)rmdir(aws_dir);
+    (void)rmdir(home);
+}
+
+static void test_key_write_failure_preserves_previous_key(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    f.op_key_count = 1;
+    snprintf(f.op_key_ids[0], sizeof f.op_key_ids[0], "AKIAOLD");
+    f.have_local_op = 0;
+    f.write_rc = EIO;
+    CHECK(run_keys(&f, cfg, &fx) == PROVISION_LOCAL_CREDENTIALS_ERROR,
+          "write failure is tagged local");
+    CHECK(f.create_count == 1, "replacement key minted");
+    CHECK(f.write_count == 1, "replacement write attempted");
+    CHECK(f.delete_count == 0,
+          "previous key kept when the replacement was not persisted");
+    config_free(cfg);
+}
+
+static void test_write_failure_is_usage(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    provision_env env;
+    FILE *errors;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    errors = tmpfile();
+    CHECK(cfg != NULL && errors != NULL, "write-failure fixture opens");
+    if (cfg == NULL || errors == NULL) {
+        config_free(cfg);
+        if (errors != NULL) {
+            fclose(errors);
+        }
+        return;
+    }
+    f.stack_present = 1;
+    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.wait_cs_no_changes = 1;
+    f.change_count = 0;
+    f.op_key_count = 1;
+    snprintf(f.op_key_ids[0], sizeof f.op_key_ids[0], "AKIAOLD");
+    f.have_local_op = 0;
+    f.write_rc = EIO;
+    env = make_env(&f, cfg, &fx);
+    env.err = errors;
+    CHECK(provision_run(&env) == CLI_EXIT_USAGE,
+          "local credentials write failure is a usage error");
+    CHECK(f.preflight_calls >= 1, "credentials preflight ran before keys");
+    CHECK(f.create_count == 1, "replacement key was minted");
+    CHECK(f.write_count == 1, "credentials write was attempted");
+    CHECK(f.delete_count == 0, "old key survives a failed local write");
+    CHECK(stream_contains(errors, "~/.aws/credentials"),
+          "write failure names the local credentials file");
+    CHECK(stream_contains(errors, "cannot read or persist"),
+          "write failure uses the local credentials diagnostic");
+    fclose(errors);
+    config_free(cfg);
+}
+
+static void test_read_failure_is_usage(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    provision_env env;
+    FILE *errors;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    errors = tmpfile();
+    CHECK(cfg != NULL && errors != NULL, "read-failure fixture opens");
+    if (cfg == NULL || errors == NULL) {
+        config_free(cfg);
+        if (errors != NULL) {
+            fclose(errors);
+        }
+        return;
+    }
+    f.stack_present = 1;
+    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.wait_cs_no_changes = 1;
+    f.change_count = 0;
+    f.op_key_count = 1;
+    snprintf(f.op_key_ids[0], sizeof f.op_key_ids[0], "AKIAOLD");
+    f.have_local_op = 1;
+    snprintf(f.local_op_key, sizeof f.local_op_key, "AKIAOLD");
+    f.cred_read_rc = EIO;
+    env = make_env(&f, cfg, &fx);
+    env.rotate = 1;
+    env.err = errors;
+    CHECK(provision_run(&env) == CLI_EXIT_USAGE,
+          "local credentials read failure is a usage error");
+    CHECK(f.create_count == 0, "no key minted when the local read fails");
+    CHECK(f.write_count == 0, "no credentials write when the local read fails");
+    CHECK(f.delete_count == 0, "no key deleted when the local read fails");
+    CHECK(stream_contains(errors, "~/.aws/credentials"),
+          "read failure names the local credentials file");
+    fclose(errors);
+    config_free(cfg);
+}
+
 int main(void) {
     test_prod_aws_init_installs_abort_hook();
     test_null_context();
@@ -1789,6 +2238,7 @@ int main(void) {
     test_noninteractive_without_yes_is_usage();
     test_empty_change_set_skips_prompt_and_execute();
     test_conforming_stack_still_runs_key_lifecycle();
+    test_dry_run_no_changes_touches_no_keys_or_credentials();
     test_execute_failure_is_aws();
     test_wait_stack_failure_is_aws();
     test_identity_mismatch_is_verify();
@@ -1804,10 +2254,21 @@ int main(void) {
     test_permissions_boundary_passed_when_set();
     test_keys_reuse_enforces_single();
     test_keys_prune_before_create_and_rotate();
+    test_keys_two_keys_no_local_preserves_fallback();
+    test_keys_mixed_status_preserves_active_on_write_failure();
+    test_keys_stale_local_removes_old_iam_key();
+    test_keys_two_key_write_failure_keeps_fallback();
     test_keys_missing_local_mints();
     test_keys_ci_not_auto_minted();
     test_keys_identity_retries_nine();
     test_keys_identity_backoff_schedule();
+    test_credentials_preflight_fails_before_aws();
+    test_dry_run_skips_credentials_preflight();
+    test_late_credentials_preflight_maps_to_usage();
+    test_unreadable_credentials_fail_before_aws();
+    test_key_write_failure_preserves_previous_key();
+    test_write_failure_is_usage();
+    test_read_failure_is_usage();
     test_retry_pause_schedule();
     test_operator_template_gate_accepts_canonical();
     test_operator_template_gate_rejects_tampered();

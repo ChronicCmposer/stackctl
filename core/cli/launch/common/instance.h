@@ -356,6 +356,24 @@ int instance_manifest_select(const char *manifest, const char *variant,
 int instance_tool_available(const char *name);
 
 /*
+ * Non-zero when `path` names a readable regular file. Rejects directories and
+ * other non-regular entries (an SSH identity must be a key file).
+ */
+int instance_identity_readable(const char *path);
+
+/*
+ * Validate the local SSH prerequisites shared by launch, start/stop and status:
+ * a readable regular SSH_IDENTITY, `ssh`, and optionally `scp`/`ssh-keyscan`.
+ * `tool_available` is the injectable resolver (NULL skips tool checks). Writes a
+ * human-readable diagnostic to `reason` and returns 0, EACCES (identity) or
+ * ENOENT (tool). Callers map a non-zero return to their usage/config exit.
+ */
+int instance_ssh_prerequisites(const instance_config *cfg,
+                               int (*tool_available)(const char *),
+                               int require_scp, int require_keyscan,
+                               char *reason, size_t cap);
+
+/*
  * Resolve the launch arch. `config_arch` is the validated ARCH value; `flag`
  * is --arch or NULL. Returns 0 with `out` set, EINVAL with `*why` naming the
  * problem (callers print it), or ENOENT.

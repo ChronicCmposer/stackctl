@@ -220,7 +220,60 @@ int main(void) {
     }
     CHECK(file_mode(missing) == 0600, "created file is mode 0600");
 
+    /* Pair upsert: both keys land in one atomic replace. */
+    CHECK(ini_upsert_pair(path, "demo", "aws_access_key_id", "PAIRKEY",
+                          "aws_secret_access_key", "PAIRSECRET",
+                          &backup) == 0,
+          "pair upsert returns 0");
+    CHECK(backup != NULL, "pair upsert returns a backup");
+    free(backup);
+    backup = NULL;
+    content = read_file(path);
+    CHECK(content != NULL, "pair target readable");
+    if (content != NULL) {
+        CHECK(strstr(content, "aws_access_key_id = PAIRKEY") != NULL,
+              "pair id written");
+        CHECK(strstr(content, "aws_secret_access_key = PAIRSECRET") != NULL,
+              "pair secret written");
+        CHECK(strstr(content, "aws_access_key_id = NEWKEY2") == NULL,
+              "previous id replaced");
+        CHECK(strstr(content, "aws_secret_access_key = DEMOSECRET") == NULL,
+              "previous secret replaced");
+        free(content);
+    }
+    CHECK(has_atomic_temp_left(root) == 0,
+          "pair upsert leaves no atomic temp file");
+
+    /*
+     * A failed pair replace must leave neither half of the previous pair
+     * behind. Make the directory unwritable so backup/temp creation fails.
+     */
+    {
+        char *ro_dir = join_path(root, "readonly");
+        char *ro_path = join_path(ro_dir, "credentials");
+        const char *before =
+            "[demo]\naws_access_key_id = OLDKEY\n"
+            "aws_secret_access_key = OLDSECRET\n";
+
+        CHECK(mkdir(ro_dir, 0700) == 0, "readonly pair dir created");
+        write_file(ro_path, before);
+        CHECK(chmod(ro_dir, 0500) == 0, "readonly pair dir made read-only");
+        CHECK(ini_upsert_pair(ro_path, "demo", "aws_access_key_id", "HALFKEY",
+                              "aws_secret_access_key", "HALFSECRET", NULL) !=
+                  0,
+              "pair upsert fails when the directory is unwritable");
+        CHECK(chmod(ro_dir, 0700) == 0, "readonly pair dir restored");
+        content = read_file(ro_path);
+        CHECK(content != NULL && strcmp(content, before) == 0,
+              "failed pair upsert leaves the complete previous file intact");
+        free(content);
+        free(ro_path);
+        free(ro_dir);
+    }
+
     /* Defensive arguments. */
+    CHECK(ini_upsert_pair(NULL, "demo", "k", "v", "k2", "v2", NULL) == EINVAL,
+          "pair NULL path rejected");
     CHECK(ini_upsert_section(NULL, "demo", "k", "v", NULL) == EINVAL,
           "NULL path rejected");
     CHECK(ini_upsert_section(path, NULL, "k", "v", NULL) == EINVAL,
