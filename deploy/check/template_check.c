@@ -639,6 +639,10 @@ static const char *const STAR_ALLOWED_ACTIONS[] = {
     "ec2:DescribeTags",
     "ec2:DescribeVpcAttribute",
     "ec2:DescribeSubnetAttribute",
+    /* CloudWatch Logs defines DescribeLogGroups with no resource types, so IAM
+     * requires Resource "*". It is a read-only list call; callers in this
+     * repository must still scope it with aws:RequestedRegion. */
+    "logs:DescribeLogGroups",
 };
 
 static int action_star_allowed(const char *action) {
