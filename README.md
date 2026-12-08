@@ -9,6 +9,7 @@ It covers:
 - `provision` — account bootstrap: the operator stack, IAM users and local credential profiles.
 - `deploy` — publish an immutable release, verify it, and update the infra stack.
 - `launch` / `terminate` — imperative single-instance lifecycle and DDNS bookkeeping.
+- `logs` — collect and preserve instance logs over an agentless SSH session.
 - `status` — read-only observability and preflight checks.
 - `refresh-ami` — move SSM AMI floats into reviewable config pins.
 - `start` / `stop` — service control over SSH.
@@ -212,6 +213,7 @@ Validation is fail-closed at startup, before any AWS call:
 | `PERMISSIONS_BOUNDARY_ARN` | no | IAM permissions-boundary ARN, applied to the instance role only. |
 | `SETUP_ENTRYPOINT` | yes | Bundle entrypoint; default `deploy.sh`. |
 | `SERVICE_UNIT` | start/stop | systemd unit name used by `start`/`stop`; no derivation convention. |
+| `LOG_SOURCE_SPEC` | no | Inline-only JSON log-source spec; empty = built-in discovery; max 16384 bytes. |
 | `SSH_PORT` | yes | Operator SSH port; default `22`. |
 | `OPERATOR_CIDR` | yes | SSH source CIDR; empty omits the SSH rule entirely. |
 | `IP_ECHO_URL` | no | Default `https://checkip.amazonaws.com`; fetched only by `status`. |
@@ -439,6 +441,10 @@ restored, and the verb exits 4. The first signal during setup interrupts the SSH
 takes the same path. SSH transport failures exit 7 but still terminate the instance unless
 kept.
 
+When a launch fails after the new instance and its IP are known, `launch` attempts a bounded
+(30 s) best-effort log collection before terminating that instance. A collection failure only
+warns and never changes the launch exit code.
+
 ```bash
 bazel run //:stackctl -- --project deploy/aws launch
 bazel run //:stackctl -- --project deploy/aws launch --arch arm64 --no-spot
@@ -463,12 +469,93 @@ With `--instance-id <id>`, terminates exactly one instance, which must carry the
 (else exit 1), and parks DNS only if the record currently points at that instance's public IP.
 This is the remedy named by launch's exit-5 messages.
 
+Before `TerminateInstances`, `terminate` also attempts log collection for every target,
+best-effort, while the public IPs are still known. The local bundle and manifest are written
+under the state tree first; upload needs a resolvable `ArtifactBucketName`, otherwise collection
+is skipped with a warning and termination proceeds. A collection failure never blocks
+termination, but it degrades an otherwise-OK run to exit 5; an existing 2/5 result is preserved.
+Under `--json`, stdout stays exactly one JSON document: the human `logs:` line is suppressed and
+collection problems remain warnings on stderr.
+
 ```bash
 bazel run //:stackctl -- --project deploy/aws terminate
 bazel run //:stackctl -- --project deploy/aws terminate --instance-id i-0123456789abcdef0
 ```
 
-Exit codes: 0, 1, 2, 5.
+Exit codes: 0, 1, 2, 3, 5.
+
+### logs
+
+```text
+logs collect --instance-id <id>
+```
+
+Pulls one Project-tagged instance's logs over an agentless SSH session, redacts
+them, and writes a redacted `bundle.log` plus a `manifest.json` locally before
+optionally uploading a copy to the artifact bucket. The target host must have
+`python3`; a missing interpreter degrades the run to partial instead of
+aborting.
+
+The local copy is written first, always. It lives under
+`$XDG_STATE_HOME/stackctl/<project>.<region>/logs/<instance-id>/<run-id>/`
+(default base `$HOME/.local/state`), where `<run-id>` is a UTC
+`YYYYMMDDTHHMMSSZ` stamp. When the infra stack exposes `ArtifactBucketName`,
+both files are then PUT under the sibling keys
+`logs/<project>/<region>/<instance-id>/<run-id>/bundle.log` and
+`manifest.json` in that bucket. The manifest records `run_id`, `project`,
+`region`, `instance_id`, `client`, `trigger`, `created_at`, `bytes`, `sha256`,
+`status` (`complete` or `partial`), and `error`.
+
+`LOG_SOURCE_SPEC` selects what is collected. When it is empty, the collector
+uses its built-in generic discovery spec: warnings from the journal plus
+`/mnt/nvme/logs/*.log`, `/var/log/cloud-init-output.log`,
+`/var/log/messages`, and `/var/log/syslog`. The value is an inline JSON spec
+only (no file path); maximum 16384 bytes. Version 1 has a `version` field and a
+`sources[]` array whose entries are one of:
+
+- `journal` — `unit`, `priority`, `extra_args[]`, optional `header`.
+- `files` — `globs[]`; each match is framed as `=== <path> ===`, and a glob
+  with no regular-file match emits a `=== <glob> (missing) ===` marker.
+- `http` — `url`, `timeout`, optional `header`; failures are per-source.
+- `command` — `command` (run through the shell), `timeout`, optional `header`.
+
+Unknown spec keys are ignored; an unknown source `type` is rejected. Example:
+
+```json
+{"version":1,"sources":[
+  {"type":"journal","unit":"strimserver","priority":"warning","header":"journal:strimserver"},
+  {"type":"files","globs":["/mnt/nvme/logs/*.log"]},
+  {"type":"http","url":"http://localhost:4000/metrics","timeout":5,"header":"metrics"},
+  {"type":"command","command":"dmesg","timeout":10,"header":"dmesg"}
+]}
+```
+
+Redaction runs in the CLI before hashing. For each line, the value after any of
+these case-insensitive keys is replaced with `<redacted>`: `password=`,
+`passphrase=`, `secret=`, `token=`, `Authorization:`,
+`aws_secret_access_key`, and `x-amz-signature`. The last two stop at the next
+`&` or whitespace for query strings. Lines without a key are copied unchanged.
+
+With `--json`, stdout is exactly one object carrying `status`, `run_id`,
+`instance_id`, `s3_uri`, `local_path`, `bytes`, and `sha256`.
+
+```bash
+bazel run //:stackctl -- --project deploy/aws logs collect --instance-id i-0123456789abcdef0
+bazel run //:stackctl -- --project deploy/aws --json logs collect --instance-id i-0123456789abcdef0
+```
+
+Exit codes: 0, 1, 2, 3, 5, 7.
+
+| Outcome | stdout | Exit |
+|---|---|---|
+| Uploaded | `s3://` URI | 0 |
+| Complete, no artifact bucket | local directory | 0 |
+| Partial content | local `bundle.log` path | 5 |
+| Upload failed (local copy kept) | local `bundle.log` path | 5 |
+| SSH transport failed | error on stderr | 7 |
+| Caller ARN / project mismatch | error on stderr | 3 |
+| Invalid request or usage | error on stderr | 1 |
+| AWS or internal failure | error on stderr | 2 |
 
 ### status
 
@@ -670,10 +757,11 @@ stackctl/
     launches                 # launch records
     release-history.log      # release tags, append-only
     operations.log           # verb, redacted args, AWS calls, outcome (0600)
+    logs/                    # redacted bundles: logs/<instance-id>/<run-id>/
 ```
 
 One coarse lock is held for the entire duration of every mutating verb (`provision`, `deploy`,
-`launch`, `terminate`, `refresh-ami`, `start`, `stop`). `status` is lockless. `--lock-timeout`
+`launch`, `terminate`, `refresh-ami`, `start`, `stop`, `logs`). `status` is lockless. `--lock-timeout`
 bounds the wait; expiry exits 1.
 
 Every locked verb appends to `operations.log`. Secrets are never written there. `status` does

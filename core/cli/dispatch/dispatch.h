@@ -4,7 +4,7 @@
  * `core/main.c` is a thin shell around `cli_dispatch_run()`: that function owns
  * the deterministic CLI pipeline described by spec §4 and CONTRACT.md —
  * global-flag parsing, verb resolution against the frozen `cli_command` table,
- * top-level help/usage/version rendering, the eight `cli_cmd_*` entry points,
+ * top-level help/usage/version rendering, the nine `cli_cmd_*` entry points,
  * stdout/stderr discipline and frozen exit-code mapping. No verb, AWS or config
  * behaviour lives here.
  *
@@ -26,7 +26,7 @@ extern "C" {
 #endif
 
 /* Spec revision reported by `--version` alongside the committed VERSION tag. */
-#define CLI_DISPATCH_SPEC_REV 8
+#define CLI_DISPATCH_SPEC_REV 9
 
 /* Environment override for the VERSION file path (tests and packaged runs). */
 #define CLI_DISPATCH_VERSION_ENV "STACKCTL_VERSION_FILE"

@@ -6,7 +6,7 @@
  * draft `.env`. This test proves those examples against the built binary:
  *
  *   1. `--version` resolves the committed VERSION tag (never "unknown").
- *   2. `--help` lists all eight frozen verbs.
+ *   2. `--help` lists all nine frozen verbs.
  *   3. An unknown `.env` key exits 1 before any AWS call.
  *   4. A valid draft `.env` passes config validation and then fails at the
  *      bazel preflight, proving the failure moved past the config boundary.
@@ -344,6 +344,7 @@ static void test_help(fixture *fx) {
     static const char *const verbs[] = {
         "provision", "deploy", "refresh-ami", "launch",
         "terminate", "status", "start",       "stop",
+        "logs",
     };
     int rc = run_cli(fx, args, 1);
     char *out = read_file(fx->stdout_path);

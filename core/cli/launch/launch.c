@@ -310,11 +310,56 @@ static void describe_leftovers(const char *const *ids, size_t count, char *names
 }
 
 /*
+ * Collect the new instance's logs before it is terminated, best-effort. The
+ * collector is optional (NULL in tests and older callers), the instance's
+ * public IP may be unknown on early failures, and there is no state directory
+ * without a state store; all three cases skip silently. A collection failure
+ * only warns: launch_fail's exit code is independent of it.
+ */
+static void collect_launch_failure_logs(instance_runtime *rt, const char *new_id,
+                                        const char *new_ip,
+                                        const char *artifact_bucket) {
+    logs_request request;
+    logs_result result;
+
+    if (new_id == NULL || new_id[0] == '\0' || new_ip == NULL ||
+        new_ip[0] == '\0' || rt->svc.logs_collect == NULL ||
+        rt->state == NULL) {
+        return;
+    }
+
+    memset(&request, 0, sizeof request);
+    request.project = rt->cfg.project;
+    request.region = rt->cfg.region;
+    request.instance_id = new_id;
+    request.public_ip = new_ip;
+    request.spec_json = rt->cfg.log_source_spec;
+    request.trigger = "launch-fail";
+    request.artifact_bucket = artifact_bucket;
+    request.state_dir = state_dir(rt->state);
+    request.ssh_identity = rt->cfg.ssh_identity;
+    request.known_hosts = known_hosts_path(rt);
+    request.ssh_user = rt->cfg.ssh_user;
+    request.ssh_port = rt->cfg.ssh_port;
+    request.strict_yes = rt->yes;
+    request.deadline_sec = LOGS_LAUNCH_DEADLINE_SEC;
+    request.max_bytes = 0;
+
+    memset(&result, 0, sizeof result);
+    if (rt->svc.logs_collect(&request, NULL, rt->svc.s3, NULL, &result) != 0 ||
+        result.status != LOGS_STATUS_OK) {
+        instance_warn(rt, "log collection for %s failed (%s): %s\n", new_id,
+                      logs_status_name(result.status), result.error);
+    }
+}
+
+/*
  * Failure cleanup: terminate the new instance (unless kept) and restore DNS
  * (snapshot IP only while it is still a live instance IP, else park).
  */
 static int launch_fail(instance_runtime *rt, const launch_options *opts,
-                       const char *new_id, const char *snapshot_ip,
+                       const char *new_id, const char *new_ip,
+                       const char *snapshot_ip, const char *artifact_bucket,
                        const char *reason, int code) {
     int cleanup_failed = 0;
 
@@ -328,6 +373,7 @@ static int launch_fail(instance_runtime *rt, const launch_options *opts,
         const char *ids[1] = {new_id};
         int timed_out = 0;
 
+        collect_launch_failure_logs(rt, new_id, new_ip, artifact_bucket);
         if (terminate_and_wait(rt, ids, 1, &timed_out) != 0 || timed_out != 0) {
             cleanup_failed = 1;
             instance_err(rt,
@@ -988,6 +1034,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
     ec2_run_result run_result;
     ec2_instance ready;
     char new_ip[EC2_IP_MAX] = {0};
+    char artifact_bucket[INST_BUCKETS_MAX] = {0};
     char release_tag[STATE_TAG_MAX] = {0};
     char release_sha[INST_SHA_MAX] = {0};
     char member[512] = {0};
@@ -1081,6 +1128,13 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
         cfn_stack_list_free(&stacks);
         return instance_fail(rt, CLI_EXIT_USAGE,
                              "infra stack is missing required outputs");
+    }
+    {
+        const char *bucket = cfn_stack_output(stack, "ArtifactBucketName");
+
+        if (bucket != NULL) {
+            snprintf(artifact_bucket, sizeof artifact_bucket, "%s", bucket);
+        }
     }
 
     /*
@@ -1282,8 +1336,9 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
 
         memset(password, 0, sizeof password);
         cfn_stack_list_free(&stacks);
-        result = launch_fail(rt, opts, run_result.instance_id, snapshot_ip,
-                             "waiter failed", status);
+        result = launch_fail(rt, opts, run_result.instance_id, new_ip,
+                             snapshot_ip, artifact_bucket, "waiter failed",
+                             status);
         return result;
     }
     snprintf(new_ip, sizeof new_ip, "%s",
@@ -1304,7 +1359,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
 
             memset(password, 0, sizeof password);
             cfn_stack_list_free(&stacks);
-            result = launch_fail(rt, opts, run_result.instance_id, snapshot_ip,
+            result = launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                 snapshot_ip, artifact_bucket,
                                  "DDNS update failed", CLI_EXIT_LAUNCH);
             return result;
         }
@@ -1456,8 +1512,9 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
             int result;
 
             cfn_stack_list_free(&stacks);
-            result = launch_fail(rt, opts, run_result.instance_id, snapshot_ip,
-                                 failure_reason, failure);
+            result = launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                 snapshot_ip, artifact_bucket, failure_reason,
+                                 failure);
             return result;
         }
 
@@ -1473,8 +1530,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
 
             if (delivered != CLI_EXIT_OK) {
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip, "DDNS password delivery failed",
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket, "DDNS password delivery failed",
                                    delivered);
             }
         }
@@ -1503,8 +1560,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                 instance_err(rt,
                              "stackctl: building the setup command failed\n");
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip, "setup command build failed",
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket, "setup command build failed",
                                    CLI_EXIT_USAGE);
             }
             snprintf(stage_dir, sizeof stage_dir, "/run/stackctl-setup.%s",
@@ -1534,8 +1591,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
             if (sshc_build_argv(SSHC_KIND_SSH, &ssh_opts, operands, 2,
                                 &argv) != 0) {
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip, "setup command build failed",
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket, "setup command build failed",
                                    CLI_EXIT_USAGE);
             }
             reconnect_operands[0] = new_ip;
@@ -1544,8 +1601,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                                 2, &reconnect_argv) != 0) {
                 sshc_argv_free(argv);
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip, "setup command build failed",
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket, "setup command build failed",
                                    CLI_EXIT_USAGE);
             }
             {
@@ -1587,14 +1644,14 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
             if (ssh_rc == EINTR) {
                 cli_signal_mark_consumed();
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip, "setup interrupted",
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket, "setup interrupted",
                                    CLI_EXIT_LAUNCH);
             }
             if (ssh_rc == ETIMEDOUT) {
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip, "setup timed out",
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket, "setup timed out",
                                    CLI_EXIT_LAUNCH);
             }
             if (ssh_rc == ENOENT || ssh_rc == ENOEXEC || ssh_rc == EACCES) {
@@ -1604,8 +1661,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                     "client",
                     strerror(ssh_rc));
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip,
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket,
                                    "setup could not start the local ssh client",
                                    CLI_EXIT_USAGE);
             }
@@ -1614,8 +1671,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                                     "SSH authentication rejected during setup");
                 ssh_auth_hint(rt);
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip,
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket,
                                    "setup SSH authentication failed",
                                    CLI_EXIT_SSH);
             }
@@ -1624,8 +1681,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                                     "SSH transport failure during setup");
                 ssh_hint(rt);
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip,
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket,
                                    "setup SSH transport failed", CLI_EXIT_SSH);
             }
             if (ssh_rc != 0) {
@@ -1634,8 +1691,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                                     strerror(ssh_rc));
                 ssh_hint(rt);
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip, "setup SSH session failed",
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket, "setup SSH session failed",
                                    CLI_EXIT_SSH);
             }
             if (remote_rc != 0) {
@@ -1648,8 +1705,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                              "%d\n",
                              remote_rc);
                 cfn_stack_list_free(&stacks);
-                return launch_fail(rt, opts, run_result.instance_id,
-                                   snapshot_ip, "setup failed",
+                return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                   snapshot_ip, artifact_bucket, "setup failed",
                                    setup_failure);
             }
         }
@@ -1779,7 +1836,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                          "terminating %s to avoid an orphan\n",
                          strerror(record_rc), run_result.instance_id);
             cfn_stack_list_free(&stacks);
-            return launch_fail(rt, opts, run_result.instance_id, snapshot_ip,
+            return launch_fail(rt, opts, run_result.instance_id, new_ip,
+                               snapshot_ip, artifact_bucket,
                                "launch record write failed",
                                CLI_EXIT_CLEANUP);
         }

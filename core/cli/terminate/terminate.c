@@ -137,6 +137,108 @@ static void forget_bindings(instance_runtime *rt, const char *const *ids,
     }
 }
 
+/*
+ * Resolve the infra stack's ArtifactBucketName once, if possible. Returns 0
+ * with `out` filled, or a non-zero errno-style code (including ENOENT when the
+ * stack, the output, or the CFN service itself is unavailable). Callers treat
+ * any failure as "no bucket": log collection is skipped, termination proceeds.
+ */
+static int resolve_artifact_bucket(instance_runtime *rt, char *out,
+                                   size_t cap) {
+    cfn_stack_list stacks;
+    char stack_name[INST_PROJECT_MAX + 16];
+    const char *bucket;
+    int rc;
+
+    out[0] = '\0';
+    if (rt->svc.cfn_describe_stacks == NULL) {
+        return ENOENT;
+    }
+    if (snprintf(stack_name, sizeof stack_name, "%s-infra", rt->cfg.project) >=
+        (int)sizeof stack_name) {
+        return ENAMETOOLONG;
+    }
+    memset(&stacks, 0, sizeof stacks);
+    rc = rt->svc.cfn_describe_stacks(rt->svc.cfn, rt->cfg.region, stack_name,
+                                     &stacks);
+    if (rc != 0 || stacks.count == 0) {
+        cfn_stack_list_free(&stacks);
+        return rc != 0 ? rc : ENOENT;
+    }
+    bucket = cfn_stack_output(&stacks.items[0], "ArtifactBucketName");
+    if (bucket == NULL || bucket[0] == '\0') {
+        cfn_stack_list_free(&stacks);
+        return ENOENT;
+    }
+    snprintf(out, cap, "%s", bucket);
+    cfn_stack_list_free(&stacks);
+    return 0;
+}
+
+/*
+ * Best-effort log collection for every id about to be terminated. Runs after
+ * ids (and their public IPs) are captured and before TerminateInstances. A
+ * missing collector is the test/back-compat path and skips silently; an
+ * unresolvable artifact bucket warns and skips; any collection failure is
+ * recorded in *collect_failed but never aborts or reorders termination.
+ */
+static void collect_logs_before_terminate(instance_runtime *rt,
+                                          const char *const *ids,
+                                          char ips[][EC2_IP_MAX],
+                                          size_t id_count,
+                                          int *collect_failed) {
+    char bucket[CFN_OUTPUT_VALUE_MAX];
+
+    if (id_count == 0 || rt->svc.logs_collect == NULL) {
+        return;
+    }
+    if (resolve_artifact_bucket(rt, bucket, sizeof bucket) != 0) {
+        instance_warn(rt,
+                      "stackctl: warning: cannot resolve ArtifactBucketName; "
+                      "skipping log collection\n");
+        return;
+    }
+    for (size_t i = 0; i < id_count; i++) {
+        logs_request req;
+        logs_result res;
+        int rc;
+
+        memset(&req, 0, sizeof req);
+        req.project = rt->cfg.project;
+        req.region = rt->cfg.region;
+        req.instance_id = ids[i];
+        req.public_ip = ips[i];
+        req.spec_json = rt->cfg.log_source_spec;
+        req.trigger = "terminate";
+        req.artifact_bucket = bucket;
+        req.state_dir = rt->state != NULL ? state_dir(rt->state) : "";
+        req.ssh_identity = rt->cfg.ssh_identity;
+        req.known_hosts = rt->state != NULL
+                              ? state_known_hosts_path(rt->state)
+                              : "";
+        req.ssh_user = rt->cfg.ssh_user;
+        req.ssh_port = rt->cfg.ssh_port;
+        req.deadline_sec = 120;
+        req.max_bytes = 0;
+
+        memset(&res, 0, sizeof res);
+        rc = rt->svc.logs_collect(&req, NULL, rt->svc.s3, NULL, &res);
+        if (rc == 0 && res.status == LOGS_STATUS_OK && res.s3_uri[0] != '\0') {
+            /* stdout carries exactly one JSON document under --json. */
+            if (!rt->json) {
+                instance_out(rt, "logs: %s\n", res.s3_uri);
+            }
+            instance_audit(rt, "logs", ids[i], "collected");
+        } else {
+            instance_warn(rt,
+                          "stackctl: warning: log collection for %s failed "
+                          "(%s): %s\n",
+                          ids[i], logs_status_name(res.status), res.error);
+            *collect_failed = 1;
+        }
+    }
+}
+
 static void emit_result(instance_runtime *rt, const char *const *ids,
                         size_t count, bool parked) {
     if (rt->json) {
@@ -167,9 +269,11 @@ int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
     const char *ids[64];
     size_t id_count = 0;
     char target_ip[EC2_IP_MAX] = {0};
+    char pair_ips[64][EC2_IP_MAX];
     char record_ip[64] = {0};
     bool parked = false;
     int waiter_failed = 0;
+    int collect_failed = 0;
     int rc;
     int exit_code;
 
@@ -228,6 +332,8 @@ int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
                 target_state[0] != '\0' ? target_state : "unknown");
         }
         snprintf(target_ip, sizeof target_ip, "%s", target->public_ip);
+        snprintf(pair_ips[id_count], sizeof pair_ips[0], "%s",
+                 target->public_ip);
         snprintf(id_storage[id_count], sizeof id_storage[0], "%s",
                  target->instance_id);
         ids[id_count] = id_storage[id_count];
@@ -235,6 +341,8 @@ int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
     } else {
         for (size_t i = 0; i < list.count && id_count < 64; i++) {
             if (instance_state_terminable(list.items[i].state)) {
+                snprintf(pair_ips[id_count], sizeof pair_ips[0], "%s",
+                         list.items[i].public_ip);
                 snprintf(id_storage[id_count], sizeof id_storage[0], "%s",
                          list.items[i].instance_id);
                 ids[id_count] = id_storage[id_count];
@@ -243,6 +351,9 @@ int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
         }
     }
     ec2_instance_list_free(&list);
+
+    collect_logs_before_terminate(rt, ids, pair_ips, id_count,
+                                  &collect_failed);
 
     if (id_count > 0) {
         ec2_terminate_result terminated;
@@ -328,7 +439,7 @@ int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
                                         ? opts->instance_id
                                         : "<sweep>",
                    waiter_failed ? "cleanup-incomplete" : "success");
-    return waiter_failed ? CLI_EXIT_CLEANUP : CLI_EXIT_OK;
+    return (waiter_failed || collect_failed) ? CLI_EXIT_CLEANUP : CLI_EXIT_OK;
 }
 
 /* ------------------------------------------------------------------------- */

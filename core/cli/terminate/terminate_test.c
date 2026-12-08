@@ -223,6 +223,93 @@ static int fake_kh_forget(const char *store, const char *instance_id) {
     return 0;
 }
 
+/* --- log collection / CFN fakes ----------------------------------------- */
+
+static int stack_present;
+static int stack_fail;
+static int bucket_present;
+
+static int fake_describe_stacks(cfn_client *client, const char *region,
+                                const char *name, cfn_stack_list *out) {
+    (void)client;
+    (void)region;
+    (void)name;
+    log_call("describe_stack");
+    if (stack_fail) {
+        return EIO;
+    }
+    if (!stack_present) {
+        return ENOENT;
+    }
+    memset(out, 0, sizeof *out);
+    out->items = calloc(1, sizeof(cfn_stack));
+    if (out->items == NULL) {
+        return ENOMEM;
+    }
+    out->count = 1;
+    if (!bucket_present) {
+        return 0;
+    }
+    out->items[0].outputs = calloc(1, sizeof(cfn_output));
+    if (out->items[0].outputs == NULL) {
+        cfn_stack_list_free(out);
+        return ENOMEM;
+    }
+    out->items[0].output_count = 1;
+    snprintf(out->items[0].outputs[0].key,
+             sizeof out->items[0].outputs[0].key, "%s", "ArtifactBucketName");
+    snprintf(out->items[0].outputs[0].value,
+             sizeof out->items[0].outputs[0].value, "%s", "demo-bucket");
+    return 0;
+}
+
+static int collect_fail;
+static int collect_calls;
+static char collected_ids[8][24];
+static char collected_ips[8][24];
+static char collected_triggers[8][24];
+static char collected_buckets[8][64];
+static int collected_deadlines[8];
+
+static int fake_logs_collect(const logs_request *req,
+                             logs_ssh_capture_fn capture, s3_client *s3,
+                             logs_put_fn put, logs_result *out) {
+    (void)capture;
+    (void)s3;
+    (void)put;
+    log_call("logs_collect");
+    if (collect_calls < 8) {
+        if (req->instance_id != NULL) {
+            snprintf(collected_ids[collect_calls],
+                     sizeof collected_ids[0], "%s", req->instance_id);
+        }
+        if (req->public_ip != NULL) {
+            snprintf(collected_ips[collect_calls],
+                     sizeof collected_ips[0], "%s", req->public_ip);
+        }
+        if (req->trigger != NULL) {
+            snprintf(collected_triggers[collect_calls],
+                     sizeof collected_triggers[0], "%s", req->trigger);
+        }
+        if (req->artifact_bucket != NULL) {
+            snprintf(collected_buckets[collect_calls],
+                     sizeof collected_buckets[0], "%s", req->artifact_bucket);
+        }
+        collected_deadlines[collect_calls] = req->deadline_sec;
+    }
+    collect_calls++;
+    memset(out, 0, sizeof *out);
+    if (collect_fail) {
+        out->status = LOGS_STATUS_SSH_FAILED;
+        snprintf(out->error, sizeof out->error, "%s", "collector failed");
+        return 0;
+    }
+    out->status = LOGS_STATUS_OK;
+    snprintf(out->s3_uri, sizeof out->s3_uri, "s3://demo-bucket/logs/%s/",
+             req->instance_id != NULL ? req->instance_id : "");
+    return 0;
+}
+
 /* --- harness ------------------------------------------------------------- */
 
 static void reset_all(void) {
@@ -248,6 +335,16 @@ static void reset_all(void) {
     snprintf(identity_arn, sizeof identity_arn, "%s",
              "arn:aws:iam::123456789012:user/demo");
     identity_fail = 0;
+    stack_present = 1;
+    stack_fail = 0;
+    bucket_present = 1;
+    collect_fail = 0;
+    collect_calls = 0;
+    memset(collected_ids, 0, sizeof collected_ids);
+    memset(collected_ips, 0, sizeof collected_ips);
+    memset(collected_triggers, 0, sizeof collected_triggers);
+    memset(collected_buckets, 0, sizeof collected_buckets);
+    memset(collected_deadlines, 0, sizeof collected_deadlines);
 }
 
 static void add_instance(const char *id, const char *state, const char *ip) {
@@ -280,6 +377,8 @@ static void make_runtime(instance_runtime *rt, instance_services *svc) {
     svc->ssm_get_parameter = fake_ssm;
     svc->kh_forget = fake_kh_forget;
     svc->iam_get_caller_identity = fake_identity;
+    svc->cfn_describe_stacks = fake_describe_stacks;
+    svc->logs_collect = NULL;
 
     instance_runtime_init(rt, &cfg, NULL, svc, 0, 0, 0);
     rt->dns_attempts = 2;
@@ -312,6 +411,83 @@ static int stream_contains(FILE *stream, const char *needle) {
     buffer[got] = '\0';
     clearerr(stream);
     return strstr(buffer, needle) != NULL;
+}
+
+static char *stream_text(FILE *stream) {
+    static char buffer[8192];
+    size_t got;
+
+    if (stream == NULL) {
+        buffer[0] = '\0';
+        return buffer;
+    }
+    fflush(stream);
+    rewind(stream);
+    got = fread(buffer, 1, sizeof buffer - 1, stream);
+    buffer[got] = '\0';
+    clearerr(stream);
+    return buffer;
+}
+
+/*
+ * Structural "exactly one JSON document" check: after trimming surrounding
+ * whitespace, the text is one balanced top-level object with no leading or
+ * trailing content. Brace depth is tracked outside JSON strings.
+ */
+static int is_single_json_object(const char *text) {
+    size_t start = 0;
+    size_t end;
+    int depth = 0;
+    int in_string = 0;
+    int escaped = 0;
+    int saw_object = 0;
+
+    if (text == NULL) {
+        return 0;
+    }
+    end = strlen(text);
+    while (start < end &&
+           (text[start] == ' ' || text[start] == '\n' ||
+            text[start] == '\r' || text[start] == '\t')) {
+        start++;
+    }
+    while (end > start &&
+           (text[end - 1] == ' ' || text[end - 1] == '\n' ||
+            text[end - 1] == '\r' || text[end - 1] == '\t')) {
+        end--;
+    }
+    if (start >= end || text[start] != '{' || text[end - 1] != '}') {
+        return 0;
+    }
+    for (size_t i = start; i < end; i++) {
+        char c = text[i];
+
+        if (in_string) {
+            if (escaped) {
+                escaped = 0;
+            } else if (c == '\\') {
+                escaped = 1;
+            } else if (c == '"') {
+                in_string = 0;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = 1;
+        } else if (c == '{') {
+            depth++;
+            saw_object = 1;
+        } else if (c == '}') {
+            depth--;
+            if (depth < 0) {
+                return 0;
+            }
+            if (depth == 0 && i != end - 1) {
+                return 0;
+            }
+        }
+    }
+    return saw_object && depth == 0;
 }
 
 /* --- tests --------------------------------------------------------------- */
@@ -607,6 +783,144 @@ static void test_identity_api_error_is_exit2(void) {
     free_runtime(&rt);
 }
 
+static void test_collector_runs_before_terminate_for_each_id(void) {
+    instance_runtime rt;
+    instance_services svc;
+    terminate_options opts = {.instance_id = NULL};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    rt.svc.logs_collect = fake_logs_collect;
+    add_instance("i-1", "running", "198.51.100.1");
+    add_instance("i-2", "running", "198.51.100.2");
+    snprintf(dns_ip, sizeof dns_ip, "%s", "198.51.100.1");
+
+    rc = terminate_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_OK, "clean collection keeps exit 0");
+    CHECK(collect_calls == 2, "collector called once per swept id");
+    CHECK(call_index("logs_collect") >= 0 &&
+              call_index("logs_collect") < call_index("terminate"),
+          "collection happens before TerminateInstances");
+    CHECK(strcmp(collected_ids[0], "i-1") == 0 &&
+              strcmp(collected_ids[1], "i-2") == 0,
+          "collector saw ids in termination order");
+    CHECK(strcmp(collected_ips[0], "198.51.100.1") == 0 &&
+              strcmp(collected_ips[1], "198.51.100.2") == 0,
+          "collector saw each id's public IP");
+    CHECK(stream_contains(rt.out, "logs: s3://demo-bucket/logs/i-1/"),
+          "successful collection prints the S3 URI");
+    free_runtime(&rt);
+}
+
+static void test_collection_failure_still_terminates_and_is_exit5(void) {
+    instance_runtime rt;
+    instance_services svc;
+    terminate_options opts = {.instance_id = NULL};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    rt.svc.logs_collect = fake_logs_collect;
+    collect_fail = 1;
+    add_instance("i-1", "running", "198.51.100.1");
+    snprintf(dns_ip, sizeof dns_ip, "%s", "198.51.100.1");
+
+    rc = terminate_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_CLEANUP,
+          "collection failure after a clean terminate is exit 5");
+    CHECK(called("terminate") && terminated_count == 1,
+          "termination still proceeds after a collection failure");
+    CHECK(call_index("logs_collect") < call_index("terminate"),
+          "failure is returned after collection, before terminate");
+    CHECK(stream_contains(rt.err, "log collection for i-1 failed"),
+          "collection failure is warned on stderr");
+    free_runtime(&rt);
+}
+
+static void test_unresolvable_bucket_skips_collection_and_keeps_exit0(void) {
+    instance_runtime rt;
+    instance_services svc;
+    terminate_options opts = {.instance_id = NULL};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    rt.svc.logs_collect = fake_logs_collect;
+    bucket_present = 0;
+    add_instance("i-1", "running", "198.51.100.1");
+    snprintf(dns_ip, sizeof dns_ip, "%s", "198.51.100.1");
+
+    rc = terminate_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_OK, "unresolvable bucket leaves exit 0");
+    CHECK(collect_calls == 0, "collection is skipped without a bucket");
+    CHECK(called("terminate") && terminated_count == 1,
+          "termination proceeds when the bucket is unresolvable");
+    CHECK(stream_contains(rt.err, "skipping log collection"),
+          "skipped collection is warned");
+    free_runtime(&rt);
+}
+
+static void test_json_suppresses_collection_line(void) {
+    instance_runtime rt;
+    instance_services svc;
+    terminate_options opts = {.instance_id = NULL};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    rt.json = 1;
+    rt.svc.logs_collect = fake_logs_collect;
+    add_instance("i-1", "running", "198.51.100.1");
+    snprintf(dns_ip, sizeof dns_ip, "%s", "198.51.100.1");
+
+    rc = terminate_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_OK, "clean JSON collection keeps exit 0");
+    CHECK(collect_calls == 1, "collector still runs under --json");
+    CHECK(stream_text(rt.out)[0] == '{',
+          "--json stdout starts with the JSON document, not a logs line");
+    CHECK(!stream_contains(rt.out, "logs:"),
+          "--json stdout has no human logs line");
+    CHECK(is_single_json_object(stream_text(rt.out)),
+          "--json stdout is exactly one JSON document");
+    CHECK(stream_contains(rt.out, "\"verb\":\"terminate\""),
+          "--json stdout carries the terminate result object");
+    free_runtime(&rt);
+}
+
+static void test_collection_request_fields_for_single_instance(void) {
+    instance_runtime rt;
+    instance_services svc;
+    terminate_options opts = {.instance_id = "i-7"};
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    rt.svc.logs_collect = fake_logs_collect;
+    rt.cfg.ssh_port = 2222;
+    add_instance("i-7", "running", "198.51.100.7");
+    snprintf(dns_ip, sizeof dns_ip, "%s", "198.51.100.7");
+
+    rc = terminate_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_OK, "single-instance clean collection exits 0");
+    CHECK(collect_calls == 1, "collector called for the single target");
+    CHECK(strcmp(collected_ids[0], "i-7") == 0,
+          "request carries the target instance id");
+    CHECK(strcmp(collected_ips[0], "198.51.100.7") == 0,
+          "request carries target->public_ip");
+    CHECK(strcmp(collected_triggers[0], "terminate") == 0,
+          "request trigger is terminate");
+    CHECK(collected_deadlines[0] == 120, "request deadline is 120 seconds");
+    CHECK(strcmp(collected_buckets[0], "demo-bucket") == 0,
+          "request carries the resolved artifact bucket");
+    free_runtime(&rt);
+}
+
 int main(void) {
     test_argv();
     test_single_instance_parks_when_record_matches();
@@ -623,6 +937,11 @@ int main(void) {
     test_terminate_api_error();
     test_identity_mismatch_is_exit3();
     test_identity_api_error_is_exit2();
+    test_collector_runs_before_terminate_for_each_id();
+    test_collection_failure_still_terminates_and_is_exit5();
+    test_unresolvable_bucket_skips_collection_and_keeps_exit0();
+    test_collection_request_fields_for_single_instance();
+    test_json_suppresses_collection_line();
 
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

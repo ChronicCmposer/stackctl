@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures;
@@ -429,6 +431,218 @@ static void test_local_exec_failure_is_not_remote_127(void) {
     CHECK(remote_rc == -1, "missing executable leaves the remote status unset");
 }
 
+static void read_tmpfile(FILE *f, char *buf, size_t cap, size_t *len_out) {
+    size_t total = 0;
+
+    rewind(f);
+    while (total < cap) {
+        size_t got = fread(buf + total, 1, cap - total, f);
+
+        total += got;
+        if (got == 0) {
+            break;
+        }
+    }
+    *len_out = total;
+}
+
+static void test_capture_plain_stdout(void) {
+    FILE *sink = tmpfile();
+    int remote_rc = -1;
+    char *args[] = {"/bin/sh", "-c", "printf 'a\\nb\\nc\\n'", NULL};
+    char buf[64];
+    size_t len = 0;
+
+    CHECK(sink != NULL, "tmpfile sink opens");
+    if (sink == NULL) {
+        return;
+    }
+    CHECK(sshc_exec_capture(args, 10, NULL, &remote_rc, sink) == 0,
+          "capture plain exec succeeds");
+    read_tmpfile(sink, buf, sizeof buf, &len);
+    CHECK(len == 6 && memcmp(buf, "a\nb\nc\n", 6) == 0,
+          "capture plain writes exact stdout bytes");
+    fclose(sink);
+}
+
+static void test_capture_sentinel_excluded(void) {
+    FILE *sink = tmpfile();
+    sshc_sentinel_spec spec = {.prefix = "STACKCTL_RC="};
+    int remote_rc = -1;
+    char *args[] = {"/bin/sh", "-c",
+                    "printf 'payload\\nSTACKCTL_RC=7\\n'", NULL};
+    char buf[64];
+    size_t len = 0;
+
+    CHECK(sink != NULL, "tmpfile sink opens");
+    if (sink == NULL) {
+        return;
+    }
+    CHECK(sshc_exec_capture(args, 10, &spec, &remote_rc, sink) == 0,
+          "capture sentinel exec succeeds");
+    CHECK(remote_rc == 7, "capture sentinel reports remote rc 7");
+    read_tmpfile(sink, buf, sizeof buf, &len);
+    CHECK(len == 8 && memcmp(buf, "payload\n", 8) == 0,
+          "capture excludes the sentinel line from the sink");
+    fclose(sink);
+}
+
+static void test_capture_null_sink_matches_exec(void) {
+    int exec_rc = -1;
+    int capture_rc = -1;
+    char *args[] = {"/bin/sh", "-c", "printf 'x\\n'; exit 3", NULL};
+
+    CHECK(sshc_exec(args, 10, NULL, &exec_rc) == 0, "exec reference succeeds");
+    CHECK(sshc_exec_capture(args, 10, NULL, &capture_rc, NULL) == 0,
+          "capture NULL sink succeeds");
+    CHECK(capture_rc == exec_rc, "capture NULL sink matches exec remote rc");
+}
+
+static void test_capture_sink_write_failure_returns_eio(void) {
+    int pipe_fds[2];
+    FILE *sink;
+    int remote_rc = -1;
+    char *args[] = {"/bin/sh", "-c", "printf 'data\\n'", NULL};
+
+    CHECK(pipe(pipe_fds) == 0, "pipe for failing sink");
+    if (pipe(pipe_fds) != 0) {
+        return;
+    }
+    close(pipe_fds[1]);
+    sink = fdopen(pipe_fds[0], "w");
+    CHECK(sink != NULL, "fdopen wraps the write-failing descriptor");
+    if (sink == NULL) {
+        close(pipe_fds[0]);
+        return;
+    }
+    /* Unbuffered: the write fails during the drain, so the EIO must be
+     * propagated from the drain path rather than only caught by a final flush. */
+    (void)setvbuf(sink, NULL, _IONBF, 0);
+    CHECK(sshc_exec_capture(args, 10, NULL, &remote_rc, sink) == EIO,
+          "capture returns EIO when the sink write fails");
+    fclose(sink);
+}
+
+/*
+ * A child that prints two lines and then blocks long past a short timeout must
+ * still deliver those bytes to the sink. A partial bundle has to survive a
+ * timeout: the capture path may not defer all sink writes to a completed run.
+ */
+static void test_capture_timeout_keeps_bytes(void) {
+    FILE *sink = tmpfile();
+    int remote_rc = -1;
+    char *args[] = {"/bin/sh", "-c", "printf 'a\\nb\\n'; sleep 30", NULL};
+    char buf[64];
+    size_t len = 0;
+
+    CHECK(sink != NULL, "timeout sink opens");
+    if (sink == NULL) {
+        return;
+    }
+    CHECK(sshc_exec_capture(args, 1, NULL, &remote_rc, sink) == ETIMEDOUT,
+          "capture timeout returns ETIMEDOUT");
+    read_tmpfile(sink, buf, sizeof buf, &len);
+    CHECK(len == 4 && memcmp(buf, "a\nb\n", 4) == 0,
+          "capture timeout still writes the bytes printed before the timeout");
+    fclose(sink);
+}
+
+/* Whole milliseconds between two CLOCK_MONOTONIC readings. */
+static long elapsed_test_millis(const struct timespec *start,
+                                const struct timespec *now) {
+    return (now->tv_sec - start->tv_sec) * 1000L +
+           (now->tv_nsec - start->tv_nsec) / 1000000L;
+}
+
+typedef struct {
+    struct timespec start;
+    int delay_ms;
+} abort_delay;
+
+static int delayed_abort(void *user) {
+    abort_delay *state = user;
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return elapsed_test_millis(&state->start, &now) >= state->delay_ms;
+}
+
+/*
+ * An abort after the child has printed must not discard those bytes: the sink
+ * keeps everything the child produced before the process group is torn down.
+ */
+static void test_capture_abort_keeps_bytes(void) {
+    FILE *sink = tmpfile();
+    int remote_rc = -1;
+    char *args[] = {"/bin/sh", "-c", "printf 'a\\nb\\n'; sleep 30", NULL};
+    abort_delay state = {.delay_ms = 200};
+    char buf[64];
+    size_t len = 0;
+
+    CHECK(sink != NULL, "abort sink opens");
+    if (sink == NULL) {
+        return;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &state.start);
+    sshc_set_abort_hook(delayed_abort, &state);
+    CHECK(sshc_exec_capture(args, 30, NULL, &remote_rc, sink) == EINTR,
+          "capture abort returns EINTR");
+    sshc_set_abort_hook(NULL, NULL);
+    read_tmpfile(sink, buf, sizeof buf, &len);
+    CHECK(len == 4 && memcmp(buf, "a\nb\n", 4) == 0,
+          "capture abort still writes the bytes printed before the abort");
+    fclose(sink);
+}
+
+static size_t tmpfile_size(FILE *f) {
+    if (fseek(f, 0, SEEK_END) != 0) {
+        return 0;
+    }
+    long end = ftell(f);
+
+    return end < 0 ? 0 : (size_t)end;
+}
+
+static long max_rss_kb(void) {
+    struct rusage usage;
+
+    if (getrusage(RUSAGE_SELF, &usage) != 0) {
+        return 0;
+    }
+    return usage.ru_maxrss;
+}
+
+/*
+ * A sink-backed capture streams; it must not accumulate the whole stdout stream
+ * in memory. A 32 MiB output reaches the sink in full while the process's peak
+ * RSS grows by far less than the stream size.
+ */
+static void test_capture_streams_without_buffering_whole_stream(void) {
+    FILE *sink = tmpfile();
+    int remote_rc = -1;
+    const size_t out_bytes = 32u * 1024u * 1024u;
+    char cmd[128];
+    char *args[] = {"/bin/sh", "-c", cmd, NULL};
+    long before;
+    long after;
+
+    CHECK(sink != NULL, "streaming sink opens");
+    if (sink == NULL) {
+        return;
+    }
+    snprintf(cmd, sizeof cmd,
+             "head -c %zu /dev/zero | tr '\\0' 'a'", out_bytes);
+    before = max_rss_kb();
+    CHECK(sshc_exec_capture(args, 30, NULL, &remote_rc, sink) == 0,
+          "large sink-backed capture succeeds");
+    after = max_rss_kb();
+    CHECK(tmpfile_size(sink) == out_bytes,
+          "large sink-backed capture writes every byte");
+    CHECK(after - before < (long)(out_bytes / 1024u / 2u),
+          "sink-backed capture does not retain the whole stream in memory");
+    fclose(sink);
+}
+
 int main(void) {
     test_golden_argv();
     test_sentinel();
@@ -441,6 +655,13 @@ int main(void) {
     test_abort_hook();
     test_progress_hook();
     test_local_exec_failure_is_not_remote_127();
+    test_capture_plain_stdout();
+    test_capture_sentinel_excluded();
+    test_capture_null_sink_matches_exec();
+    test_capture_sink_write_failure_returns_eio();
+    test_capture_timeout_keeps_bytes();
+    test_capture_abort_keeps_bytes();
+    test_capture_streams_without_buffering_whole_stream();
 
     if (failures != 0) {
         fprintf(stderr, "ssh_test: %d failure(s)\n", failures);

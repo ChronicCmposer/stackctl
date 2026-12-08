@@ -391,6 +391,35 @@ static void test_envfile_errors(void) {
         CHECK(ef == NULL, "over-long key leaves out null");
     }
 
+    /* A single physical line beyond the raised cap is still rejected. */
+    {
+        enum { OVER_CAP_LEN = 40000 };
+        char *big = malloc(OVER_CAP_LEN + 2);
+
+        CHECK(big != NULL, "allocate over-cap line");
+        if (big != NULL) {
+            FILE *file;
+
+            big[0] = 'K';
+            big[1] = '=';
+            memset(big + 2, 'a', OVER_CAP_LEN - 2);
+            big[OVER_CAP_LEN] = '\n';
+            big[OVER_CAP_LEN + 1] = '\0';
+            file = fopen(path, "w");
+            CHECK(file != NULL, "open over-cap envfile");
+            if (file != NULL) {
+                fputs(big, file);
+                fclose(file);
+            }
+            CHECK(config_envfile_load(path, &ef, err, sizeof err) != 0,
+                  "line beyond the raised cap rejected");
+            CHECK(ef == NULL, "over-cap line leaves out null");
+            CHECK(strstr(err, "line too long") != NULL,
+                  "over-cap line reports line too long");
+            free(big);
+        }
+    }
+
     free(missing);
     free(path);
     free(root);
@@ -665,6 +694,80 @@ static void test_relative_resolution(void) {
     unsetenv("BUILD_WORKING_DIRECTORY");
     free(root);
     free(dir);
+}
+
+/* ------------------------------------------------------------------------- */
+/* LOG_SOURCE_SPEC (optional inline JSON)                                    */
+/* ------------------------------------------------------------------------- */
+
+static void test_log_source_spec(void) {
+    static const char *const spec = "{\"version\":1,\"sources\":[]}";
+    static const kv with_spec[] = {{"LOG_SOURCE_SPEC", spec}};
+    static const kv unknown_near_miss[] = {{"LOG_SOURCE_SPECX", spec}};
+    char *root = NULL;
+    char *dir = NULL;
+    stackctl_config *cfg;
+
+    /* Allowlisted key round-trips byte-for-byte from the project config. */
+    cfg = load_valid_repo("LOG_SOURCE_SPEC loads", with_spec,
+                          ARRAY_LEN(with_spec), &root, &dir);
+    CHECK(cfg != NULL, "LOG_SOURCE_SPEC accepted");
+    if (cfg != NULL) {
+        const char *got = config_get(cfg, "LOG_SOURCE_SPEC");
+
+        CHECK(got != NULL && strcmp(got, spec) == 0,
+              "config_get returns exact LOG_SOURCE_SPEC string");
+    }
+    config_free(cfg);
+    free(root);
+    free(dir);
+
+    /* A near-miss key is still rejected as unknown. */
+    expect_invalid_msg("LOG_SOURCE_SPECX rejected", unknown_near_miss,
+                       ARRAY_LEN(unknown_near_miss),
+                       "unknown configuration key");
+
+    /* The key is optional: its absence loads and config_get returns NULL. */
+    cfg = load_valid_repo("LOG_SOURCE_SPEC optional", NULL, 0, &root, &dir);
+    CHECK(cfg != NULL, "config without LOG_SOURCE_SPEC loads");
+    if (cfg != NULL) {
+        CHECK(config_get(cfg, "LOG_SOURCE_SPEC") == NULL,
+              "absent LOG_SOURCE_SPEC yields NULL");
+    }
+    config_free(cfg);
+    free(root);
+    free(dir);
+
+    /* A multi-KiB inline spec must load and round-trip (D5: the old 4096-byte
+     * line buffer rejected values the contract accepts up to 16384 bytes). */
+    {
+        enum { BIG_SPEC_LEN = 10000 };
+        kv with_big[] = {{"LOG_SOURCE_SPEC", NULL}};
+        char *big = malloc(BIG_SPEC_LEN + 1);
+
+        CHECK(big != NULL, "allocate multi-KiB spec");
+        if (big != NULL) {
+            big[0] = '{';
+            memset(big + 1, 'x', BIG_SPEC_LEN - 2);
+            big[BIG_SPEC_LEN - 1] = '}';
+            big[BIG_SPEC_LEN] = '\0';
+            with_big[0].value = big;
+
+            cfg = load_valid_repo("LOG_SOURCE_SPEC multi-KiB loads", with_big,
+                                  ARRAY_LEN(with_big), &root, &dir);
+            CHECK(cfg != NULL, "multi-KiB LOG_SOURCE_SPEC accepted");
+            if (cfg != NULL) {
+                const char *got = config_get(cfg, "LOG_SOURCE_SPEC");
+
+                CHECK(got != NULL && strcmp(got, big) == 0,
+                      "config_get returns full multi-KiB LOG_SOURCE_SPEC");
+            }
+            config_free(cfg);
+            free(root);
+            free(dir);
+            free(big);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1289,6 +1392,7 @@ int main(void) {
     test_region_consistency();
     test_repo_root();
     test_relative_resolution();
+    test_log_source_spec();
     test_unknown_and_required();
     test_cross_keys();
     test_ingress_rules();

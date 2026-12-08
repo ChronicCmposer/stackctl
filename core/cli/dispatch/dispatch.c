@@ -3,7 +3,7 @@
  *
  * This is the only place that knows the frozen verb table. It turns a raw
  * command line into either top-level help/version output (no project needed) or
- * a `cli_ctx` handed to one of the eight wave-4 entry points, and maps the
+ * a `cli_ctx` handed to one of the nine wave-4 entry points, and maps the
  * result onto the frozen exit-code contract. Diagnostics go to stderr; stdout
  * carries verb output, help and the version line only.
  */
@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "core/cli/launch/launch_internal.h"
+#include "core/cli/logs/logs_internal.h"
 #include "core/cli/startstop/startstop_internal.h"
 #include "core/cli/terminate/terminate_internal.h"
 
@@ -48,6 +49,8 @@ static const cli_command commands[] = {
     {"start", "start the on-box service unit",
      "start [flags]", cli_cmd_start, 1, 0},
     {"stop", "stop the on-box service unit", "stop [flags]", cli_cmd_stop, 1, 0},
+    {"logs", "collect and preserve instance logs",
+     "logs collect --instance-id <id>", cli_cmd_logs, 1, 0},
 };
 
 #define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
@@ -190,6 +193,10 @@ static const cli_option_spec *command_options(const char *verb, size_t *count) {
     if (strcmp(verb, "start") == 0 || strcmp(verb, "stop") == 0) {
         *count = startstop_option_count;
         return startstop_option_specs;
+    }
+    if (strcmp(verb, "logs") == 0) {
+        *count = logs_option_count;
+        return logs_option_specs;
     }
     return NULL;
 }

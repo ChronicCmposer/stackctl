@@ -141,7 +141,7 @@ the code they build.
 ## Documentation
 
 - `README.md` is the operator and developer surface: build, configuration, all
-  eight verbs, exit codes, DDNS/SSM setup, SSH behavior and troubleshooting.
+  nine verbs, exit codes, DDNS/SSM setup, SSH behavior and troubleshooting.
 - Keep documentation in sync with the code. Derive commands, flags and config keys
   from the sources and the design specification; never document unverified
   behavior.

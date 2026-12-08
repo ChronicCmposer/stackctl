@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <stddef.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -117,6 +118,20 @@ void sshc_set_progress_hook(sshc_progress_fn fn, void *user, int interval_sec);
  */
 int sshc_exec(char *const argv[], int timeout_sec,
               const sshc_sentinel_spec *sentinel, int *remote_rc);
+
+/*
+ * Identical to sshc_exec(), but every stdout byte not consumed as a sentinel
+ * line is written verbatim to `stdout_sink`. `stdout_sink == NULL` behaves
+ * exactly like sshc_exec(). Sentinel parsing (when sentinel is non-NULL) uses
+ * only the in-memory capture; bytes starting with the sentinel prefix are not
+ * written to the sink. Returns 0 on a completed remote execution (remote status
+ * in *remote_rc), ETIMEDOUT on timeout, EIO if the sink write fails, or the
+ * transport classification sshc_exec() returns (ENOTCONN/SSHC_EAUTH/local
+ * exec errno). Timeout/abort/255 semantics are unchanged.
+ */
+int sshc_exec_capture(char *const argv[], int timeout_sec,
+                      const sshc_sentinel_spec *sentinel, int *remote_rc,
+                      FILE *stdout_sink);
 
 /*
  * sshc_exec() classification for an SSH exit 255 whose stderr identifies an

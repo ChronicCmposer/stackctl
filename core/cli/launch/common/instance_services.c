@@ -77,6 +77,7 @@ int instance_services_open(instance_services *svc, const char *project,
     svc->kh_forget = kh_forget;
     svc->tool_available = instance_tool_available;
     svc->iam_get_caller_identity = iam_get_caller_identity;
+    svc->logs_collect = logs_collect;
     return 0;
 }
 

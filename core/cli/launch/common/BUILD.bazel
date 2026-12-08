@@ -34,6 +34,7 @@ cc_library(
         "//core/ec2",
         "//core/iam",
         "//core/knownhosts",
+        "//core/logs",
         "//core/s3",
         "//core/ssh",
         "//core/ssm",

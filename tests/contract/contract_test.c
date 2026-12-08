@@ -63,10 +63,11 @@ static void test_verb_table(void) {
     static const char *const expected[] = {
         "provision", "deploy", "refresh-ami", "launch",
         "terminate", "status", "start",        "stop",
+        "logs",
     };
 
     CHECK(names != NULL, "verb table present");
-    CHECK(count == sizeof(expected) / sizeof(expected[0]), "eight verbs");
+    CHECK(count == sizeof(expected) / sizeof(expected[0]), "nine verbs");
     for (size_t i = 0; i < count && i < sizeof(expected) / sizeof(expected[0]);
          i++) {
         CHECK(strcmp(names[i], expected[i]) == 0, "frozen verb order");

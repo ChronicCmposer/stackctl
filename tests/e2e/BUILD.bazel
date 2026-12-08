@@ -36,6 +36,23 @@ cc_test(
 )
 
 cc_test(
+    name = "logs_test",
+    srcs = ["logs_test.c"],
+    copts = common_copts,
+    features = ["-supports_dynamic_linker"],
+    linkopts = ["-static"],
+    linkstatic = True,
+    deps = [
+        "//core/cli/launch/common:instance_common",
+        "//core/cli/terminate",
+        "//core/crypto",
+        "//core/logs",
+        "//core/state",
+        "@yyjson",
+    ],
+)
+
+cc_test(
     name = "stack_test",
     srcs = ["stack_test.c"],
     copts = common_copts,

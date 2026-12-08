@@ -11,6 +11,7 @@ test_suite(
         "//tests/contract:contract_test",
         "//tests/contract:network_seam_test",
         "//tests/e2e:lifecycle_test",
+        "//tests/e2e:logs_test",
         "//tests/e2e:stack_test",
     ],
 )

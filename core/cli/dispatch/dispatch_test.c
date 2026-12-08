@@ -99,13 +99,14 @@ static void test_table(void) {
     static const char *const expected[] = {
         "provision", "deploy", "refresh-ami", "launch",
         "terminate", "status", "start",       "stop",
+        "logs",
     };
     size_t count = 0;
     const cli_command *table = cli_dispatch_table(&count);
 
     CHECK(table != NULL);
     CHECK(count == sizeof(expected) / sizeof(expected[0]));
-    for (size_t i = 0; i < count && i < 8; i++) {
+    for (size_t i = 0; i < count; i++) {
         int preview = strcmp(expected[i], "provision") == 0 ||
                       strcmp(expected[i], "deploy") == 0 ||
                       strcmp(expected[i], "refresh-ami") == 0;
@@ -253,7 +254,7 @@ static void test_version(void) {
         read_stream(stream, text, sizeof(text));
         fclose(stream);
         CHECK(strstr(text, "v9.9.9") != NULL);
-        CHECK(strstr(text, "spec rev 8") != NULL);
+        CHECK(strstr(text, "spec rev 9") != NULL);
         CHECK(strchr(text, '\n') != NULL);
     }
 
@@ -266,7 +267,7 @@ static void test_version(void) {
         read_stream(stream, text, sizeof(text));
         fclose(stream);
         CHECK(strstr(text, "unknown") != NULL);
-        CHECK(strstr(text, "spec rev 8") != NULL);
+        CHECK(strstr(text, "spec rev 9") != NULL);
     }
     (void)unlink(path);
     (void)unsetenv(CLI_DISPATCH_VERSION_ENV);
@@ -547,7 +548,7 @@ static void test_run_version(void) {
     rc = capture_fd(STDOUT_FILENO, call_run, &call, out, sizeof(out));
     CHECK(rc == CLI_EXIT_OK);
     CHECK(strstr(out, "v1.2.3") != NULL);
-    CHECK(strstr(out, "spec rev 8") != NULL);
+    CHECK(strstr(out, "spec rev 9") != NULL);
     (void)unlink(path);
     (void)unsetenv(CLI_DISPATCH_VERSION_ENV);
 }

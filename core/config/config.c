@@ -74,7 +74,7 @@ static const char *const known_keys[] = {
     "DDNS_HOST",          "DDNS_DOMAIN",       "DDNS_ONBOX",
     "RELEASE_TARGETS",    "BAZEL_COMMAND",     "ENABLE_CI_USER",
     "TEMPLATE_OVERRIDE",  "IMAGE_BUILDER_PARENT_IMAGE",
-    "PERMISSIONS_BOUNDARY_ARN", NULL,
+    "PERMISSIONS_BOUNDARY_ARN", "LOG_SOURCE_SPEC", NULL,
 };
 
 static int key_is_known(const char *key) {

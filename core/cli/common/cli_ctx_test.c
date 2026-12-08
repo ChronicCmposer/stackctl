@@ -181,12 +181,13 @@ static void test_registration(void) {
         {"status", "s", "status", NULL, 0, 0},
         {"start", "a", "start", NULL, 1, 0},
         {"stop", "o", "stop", NULL, 1, 0},
+        {"logs", "g", "logs", NULL, 1, 0},
     };
     size_t count = 0;
     const char *const *names = cli_verb_names(&count);
 
     CHECK(names != NULL, "verb names");
-    CHECK(count == 8, "eight frozen verbs");
+    CHECK(count == 9, "nine frozen verbs");
     for (size_t i = 0; names != NULL && i < count; i++) {
         CHECK(cli_verb_known(names[i]) == 1, "known verb");
         CHECK(cli_command_find(commands, ARRAY_LEN(commands), names[i]) != NULL,
@@ -202,6 +203,7 @@ static void test_registration(void) {
     CHECK(cli_verb_mutates("terminate") == 1, "terminate locks");
     CHECK(cli_verb_mutates("start") == 1, "start locks");
     CHECK(cli_verb_mutates("stop") == 1, "stop locks");
+    CHECK(cli_verb_mutates("logs") == 1, "logs locks");
     CHECK(cli_verb_mutates("bogus") == 0, "unknown does not lock");
     CHECK(cli_verb_mutates(NULL) == 0, "NULL does not lock");
     CHECK(cli_command_find(commands, ARRAY_LEN(commands), "bogus") == NULL,
@@ -210,7 +212,7 @@ static void test_registration(void) {
     CHECK(cli_command_find(commands, ARRAY_LEN(commands), NULL) == NULL,
           "find NULL name");
     size_t ignored = 0;
-    CHECK(cli_verb_names(&ignored) != NULL && ignored == 8, "names again");
+    CHECK(cli_verb_names(&ignored) != NULL && ignored == 9, "names again");
 }
 
 /* ------------------------------------------------------------------------- */

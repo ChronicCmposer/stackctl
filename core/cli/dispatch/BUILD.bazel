@@ -25,6 +25,7 @@ cc_library(
         "//core/cli/common:cli",
         "//core/cli/deploy",
         "//core/cli/launch",
+        "//core/cli/logs",
         "//core/cli/provision",
         "//core/cli/refresh_ami",
         "//core/cli/startstop",

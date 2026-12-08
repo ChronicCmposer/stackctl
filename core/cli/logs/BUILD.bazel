@@ -1,0 +1,55 @@
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+# `stackctl logs collect` — pull, redact, persist and optionally upload one
+# instance's logs (CONTRACT §9).
+cc_library(
+    name = "logs",
+    srcs = ["logs.c"],
+    hdrs = ["logs_internal.h"],
+    copts = [
+        "-std=gnu23",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    features = ["-supports_dynamic_linker"],
+    includes = ["."],
+    linkstatic = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//core/cfn",
+        "//core/cli/common:cli",
+        "//core/cli/launch/common:instance_common",
+        "//core/ec2",
+        "//core/logs",
+        "//core/state",
+        "@yyjson",
+    ],
+)
+
+alias(
+    name = "cli_logs",
+    actual = ":logs",
+)
+
+cc_test(
+    name = "logs_test",
+    srcs = ["logs_test.c"],
+    copts = [
+        "-std=gnu23",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    features = ["-supports_dynamic_linker"],
+    linkopts = ["-static"],
+    linkstatic = True,
+    deps = [
+        ":logs",
+        "//core/cfn",
+        "//core/ec2",
+        "//core/logs",
+        "//core/state",
+        "@yyjson",
+    ],
+)

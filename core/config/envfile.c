@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ENVFILE_LINE_MAX 4096
+#define ENVFILE_LINE_MAX 32768
 #define ENVFILE_KEY_MAX 256
 
 typedef struct {
@@ -140,7 +140,7 @@ static int parse_line(char *line, char **key_out, char **value_out) {
 int config_envfile_load(const char *path, config_envfile **out, char *err, size_t err_cap) {
     FILE *file;
     config_envfile *ef;
-    char line[ENVFILE_LINE_MAX];
+    char *line;
     size_t line_no = 0;
 
     if (out == NULL) {
@@ -175,15 +175,25 @@ int config_envfile_load(const char *path, config_envfile **out, char *err, size_
         return -1;
     }
 
-    while (fgets(line, sizeof line, file) != NULL) {
+    line = malloc(ENVFILE_LINE_MAX);
+    if (line == NULL) {
+        fclose(file);
+        config_envfile_free(ef);
+        if (err != NULL && err_cap > 0) {
+            snprintf(err, err_cap, "out of memory reading %s", path);
+        }
+        return -1;
+    }
+
+    while (fgets(line, ENVFILE_LINE_MAX, file) != NULL) {
         char *key = NULL;
         char *value = NULL;
         int parsed;
 
         line_no++;
         /* A full buffer without a newline means the logical line overflowed. */
-        if (strlen(line) == sizeof line - 1 && line[sizeof line - 2] != '\n' &&
-            !feof(file)) {
+        if (strlen(line) == ENVFILE_LINE_MAX - 1 &&
+            line[ENVFILE_LINE_MAX - 2] != '\n' && !feof(file)) {
             if (err != NULL && err_cap > 0) {
                 snprintf(err, err_cap, "%s:%zu: line too long", path, line_no);
             }
@@ -231,11 +241,13 @@ int config_envfile_load(const char *path, config_envfile **out, char *err, size_
     }
 
     fclose(file);
+    free(line);
     *out = ef;
     return 0;
 
 fail:
     fclose(file);
+    free(line);
     config_envfile_free(ef);
     return -1;
 }

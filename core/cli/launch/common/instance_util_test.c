@@ -395,6 +395,28 @@ static void test_misc(void) {
     CHECK(instance_find(&list, "i-x") == NULL, "missing id is NULL");
 }
 
+static void test_log_source_spec_truncation(void) {
+    static char oversized[INST_SPEC_MAX + 4096];
+    char spec[INST_SPEC_MAX];
+    size_t i;
+
+    for (i = 0; i < sizeof oversized - 1; i++) {
+        oversized[i] = 'a' + (char)(i % 26);
+    }
+    oversized[sizeof oversized - 1] = '\0';
+
+    instance_copy_log_source_spec(spec, oversized);
+    CHECK(spec[0] != '\0', "over-capacity spec is not empty");
+    CHECK(strlen(spec) == INST_SPEC_MAX - 1,
+          "over-capacity spec truncated to cap-1 bytes");
+    CHECK(spec[INST_SPEC_MAX - 1] == '\0', "truncated spec is NUL terminated");
+    CHECK(strncmp(spec, oversized, INST_SPEC_MAX - 1) == 0,
+          "truncated spec preserves the input prefix");
+
+    instance_copy_log_source_spec(spec, NULL);
+    CHECK(spec[0] == '\0', "absent spec copies empty");
+}
+
 static char *make_credentials_home(void) {
     char *home = strdup("/tmp/stackctl-services-XXXXXX");
     char dir[PATH_MAX];
@@ -465,6 +487,7 @@ int main(void) {
     test_arch();
     test_types();
     test_misc();
+    test_log_source_spec_truncation();
 
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

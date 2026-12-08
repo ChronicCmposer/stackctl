@@ -362,6 +362,272 @@ static int is_space_char(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+/* ------------------------------------------------------------------------- */
+/* Stdout destination                                                        */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Where run_once() sends a child's stdout. With no sink the whole stream is
+ * captured in memory, keeping sshc_exec() byte-for-byte unchanged. With a sink
+ * the stream is filtered and written as it is read, so a timeout or abort keeps
+ * every byte already produced and the capture never grows with the stream.
+ * Only the current line's prefix window and the last non-empty line (for
+ * sentinel parsing) are retained.
+ */
+static int parse_prefixed(const capture *out, const char *prefix, int *value);
+
+typedef enum {
+    SINK_LINE_UNDECIDED = 0, /* fewer than prefix_len bytes seen on this line */
+    SINK_LINE_STREAMING,     /* line is not a sentinel: forwarded as it arrives */
+    SINK_LINE_SUPPRESSED     /* line starts with the sentinel prefix: withheld */
+} sink_line_state;
+
+typedef struct {
+    FILE *sink;         /* NULL: capture everything in `buf` */
+    const char *prefix; /* sentinel prefix when sink is non-NULL, else NULL */
+    size_t prefix_len;
+    capture buf;        /* full capture, sink == NULL only */
+    sink_line_state state;
+    char *pending; /* undecided line head; bounded by prefix_len */
+    size_t pending_len;
+    size_t pending_cap;
+    int line_blank;    /* every byte seen on the current line is whitespace */
+    capture last_line; /* sink != NULL: content of the last non-empty line */
+    int err;           /* sticky append/write error */
+} stdout_out;
+
+static void stdout_out_init(stdout_out *out, FILE *sink, const char *prefix) {
+    memset(out, 0, sizeof *out);
+    out->sink = sink;
+    out->line_blank = 1;
+    if (sink == NULL) {
+        return;
+    }
+    out->prefix = prefix;
+    out->prefix_len = prefix != NULL ? strlen(prefix) : 0;
+    out->state = out->prefix_len == 0 ? SINK_LINE_STREAMING
+                                      : SINK_LINE_UNDECIDED;
+}
+
+static void stdout_out_free(stdout_out *out) {
+    capture_free(&out->buf);
+    capture_free(&out->last_line);
+    free(out->pending);
+    out->pending = NULL;
+    out->pending_len = 0;
+    out->pending_cap = 0;
+}
+
+static int stdout_write(stdout_out *out, const char *data, size_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    return fwrite(data, 1, len, out->sink) == len ? 0 : EIO;
+}
+
+static int stdout_pending_append(stdout_out *out, const char *data,
+                                 size_t len) {
+    if (out->pending_len + len + 1 > out->pending_cap) {
+        size_t want = out->pending_len + len + 1;
+        size_t next = out->pending_cap == 0 ? 64 : out->pending_cap;
+
+        while (next < want) {
+            if (next > ((size_t)-1) / 2) {
+                return ENOMEM;
+            }
+            next *= 2;
+        }
+        char *grown = realloc(out->pending, next);
+
+        if (grown == NULL) {
+            return ENOMEM;
+        }
+        out->pending = grown;
+        out->pending_cap = next;
+    }
+    memcpy(out->pending + out->pending_len, data, len);
+    out->pending_len += len;
+    out->pending[out->pending_len] = '\0';
+    return 0;
+}
+
+static void stdout_clear_last_line(stdout_out *out) {
+    out->last_line.len = 0;
+    if (out->last_line.data != NULL) {
+        out->last_line.data[0] = '\0';
+    }
+}
+
+static int stdout_append_last_line(stdout_out *out, const char *data,
+                                   size_t len) {
+    return capture_append(&out->last_line, data, len);
+}
+
+/* Finish a line shorter than the prefix (therefore never a sentinel). */
+static int stdout_finish_undecided(stdout_out *out, int has_newline) {
+    int rc;
+
+    if (!out->line_blank) {
+        stdout_clear_last_line(out);
+    }
+    rc = stdout_write(out, out->pending, out->pending_len);
+    if (rc != 0) {
+        return rc;
+    }
+    out->pending_len = 0;
+    if (has_newline) {
+        rc = stdout_write(out, "\n", 1);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    out->line_blank = 1;
+    out->state = SINK_LINE_UNDECIDED;
+    return 0;
+}
+
+static int stdout_stream_feed(stdout_out *out, const char *data, size_t len) {
+    size_t at = 0;
+
+    while (at < len) {
+        if (out->state == SINK_LINE_STREAMING) {
+            const char *newline = memchr(data + at, '\n', len - at);
+            size_t stop = newline != NULL ? (size_t)(newline - data) : len;
+
+            if (stop > at) {
+                for (size_t i = at; i < stop; i++) {
+                    if (!is_space_char(data[i])) {
+                        out->line_blank = 0;
+                        break;
+                    }
+                }
+                int rc = stdout_write(out, data + at, stop - at);
+
+                if (rc != 0) {
+                    return rc;
+                }
+            }
+            if (newline == NULL) {
+                return 0;
+            }
+            if (!out->line_blank) {
+                stdout_clear_last_line(out);
+            }
+            int rc = stdout_write(out, "\n", 1);
+
+            if (rc != 0) {
+                return rc;
+            }
+            out->line_blank = 1;
+            out->state = out->prefix_len == 0 ? SINK_LINE_STREAMING
+                                              : SINK_LINE_UNDECIDED;
+            at = stop + 1;
+            continue;
+        }
+        if (out->state == SINK_LINE_SUPPRESSED) {
+            const char *newline = memchr(data + at, '\n', len - at);
+            size_t stop = newline != NULL ? (size_t)(newline - data) : len;
+
+            if (stop > at) {
+                int rc = stdout_append_last_line(out, data + at, stop - at);
+
+                if (rc != 0) {
+                    return rc;
+                }
+            }
+            if (newline == NULL) {
+                return 0;
+            }
+            out->line_blank = 1;
+            out->state = SINK_LINE_UNDECIDED;
+            at = stop + 1;
+            continue;
+        }
+        /* Undecided: gather the line head, up to prefix_len bytes. */
+        {
+            char c = data[at];
+
+            if (c == '\n') {
+                int rc = stdout_finish_undecided(out, 1);
+
+                if (rc != 0) {
+                    return rc;
+                }
+                at++;
+                continue;
+            }
+            if (!is_space_char(c)) {
+                out->line_blank = 0;
+            }
+            int rc = stdout_pending_append(out, &c, 1);
+
+            if (rc != 0) {
+                return rc;
+            }
+            at++;
+            if (out->pending_len < out->prefix_len) {
+                continue;
+            }
+            if (memcmp(out->pending, out->prefix, out->prefix_len) == 0) {
+                stdout_clear_last_line(out);
+                rc = stdout_append_last_line(out, out->pending,
+                                              out->pending_len);
+                if (rc != 0) {
+                    return rc;
+                }
+                out->pending_len = 0;
+                out->state = SINK_LINE_SUPPRESSED;
+            } else {
+                rc = stdout_write(out, out->pending, out->pending_len);
+                if (rc != 0) {
+                    return rc;
+                }
+                out->pending_len = 0;
+                out->state = SINK_LINE_STREAMING;
+            }
+        }
+    }
+    return 0;
+}
+
+static int stdout_out_feed(stdout_out *out, const char *data, size_t len) {
+    if (out->sink == NULL) {
+        return capture_append(&out->buf, data, len);
+    }
+    return stdout_stream_feed(out, data, len);
+}
+
+/*
+ * Flush the trailing partial line and the sink. Returns 0, or the sticky stream
+ * error / EIO if the sink could not be flushed.
+ */
+static int stdout_finish(stdout_out *out) {
+    int rc;
+
+    if (out->sink == NULL) {
+        return 0;
+    }
+    if (out->err != 0) {
+        return out->err;
+    }
+    if (out->state == SINK_LINE_UNDECIDED) {
+        rc = stdout_finish_undecided(out, 0);
+        if (rc != 0) {
+            return rc;
+        }
+    } else if (out->state == SINK_LINE_STREAMING && !out->line_blank) {
+        stdout_clear_last_line(out);
+    }
+    return fflush(out->sink) == 0 ? 0 : EIO;
+}
+
+static int stdout_sentinel_value(const stdout_out *out, const char *prefix,
+                                 int *value) {
+    const capture *source = out->sink == NULL ? &out->buf : &out->last_line;
+
+    return parse_prefixed(source, prefix, value);
+}
+
 static int parse_prefixed(const capture *out, const char *prefix, int *value) {
     size_t end = out->len;
     size_t start;
@@ -433,30 +699,43 @@ static int parse_decimal(const capture *out, int *value) {
 /* Exec core                                                                 */
 /* ------------------------------------------------------------------------- */
 
-static int drain_pipe(int fd, capture *out) {
+/*
+ * Drain stdout into `out`. Errors are recorded rather than dropped: an append
+ * (ENOMEM) or a sink write (EIO) failure lands in `*io_error`, and the loop
+ * keeps reading so the child never blocks on a full pipe.
+ */
+static void drain_pipe(int fd, stdout_out *out, int *io_error) {
     char chunk[4096];
 
     for (;;) {
         ssize_t got = read(fd, chunk, sizeof chunk);
 
         if (got > 0) {
-            int rc = capture_append(out, chunk, (size_t)got);
+            if (out->err == 0) {
+                int rc = stdout_out_feed(out, chunk, (size_t)got);
 
-            if (rc != 0) {
-                return rc;
+                if (rc != 0) {
+                    out->err = rc;
+                    if (*io_error == 0) {
+                        *io_error = rc;
+                    }
+                }
             }
             continue;
         }
         if (got == 0) {
-            return 0;
+            return;
         }
         if (errno == EINTR) {
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return 0;
+            return;
         }
-        return errno;
+        if (*io_error == 0) {
+            *io_error = errno;
+        }
+        return;
     }
 }
 
@@ -465,9 +744,8 @@ static int drain_pipe(int fd, capture *out) {
  * stderr. Classification still gets its private copy, but remote setup output,
  * systemctl errors and scp diagnostics stay visible to the operator.
  */
-static int drain_pipe_tee(int fd, capture *out) {
+static void drain_pipe_tee(int fd, capture *out, int *io_error) {
     char chunk[4096];
-    int capture_rc = 0;
 
     for (;;) {
         ssize_t got = read(fd, chunk, sizeof chunk);
@@ -478,10 +756,15 @@ static int drain_pipe_tee(int fd, capture *out) {
             /*
              * Forwarding is independent of classification storage: an append
              * failure (including the bounded buffer refusing growth) must not
-             * drop or stop the operator-visible stderr stream.
+             * drop or stop the operator-visible stderr stream, but it is still
+             * reported so callers never treat a truncated capture as success.
              */
-            if (capture_rc == 0) {
-                capture_rc = capture_append(out, chunk, (size_t)got);
+            if (*io_error == 0) {
+                int rc = capture_append(out, chunk, (size_t)got);
+
+                if (rc != 0) {
+                    *io_error = rc;
+                }
             }
             while (written < (size_t)got) {
                 ssize_t sent = write(STDERR_FILENO, chunk + written,
@@ -498,15 +781,18 @@ static int drain_pipe_tee(int fd, capture *out) {
             continue;
         }
         if (got == 0) {
-            return capture_rc;
+            return;
         }
         if (errno == EINTR) {
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return capture_rc;
+            return;
         }
-        return errno;
+        if (*io_error == 0) {
+            *io_error = errno;
+        }
+        return;
     }
 }
 
@@ -556,7 +842,7 @@ static void report_exec_failure(int exec_fd, int error) {
     (void)!write(exec_fd, &saved, sizeof saved);
 }
 
-static int run_once(char *const argv[], int timeout_sec, capture *out,
+static int run_once(char *const argv[], int timeout_sec, stdout_out *out,
                     capture *err_out, int *status_out, int *timed_out,
                     int *exec_errno_out) {
     int pipe_fds[2];
@@ -568,6 +854,7 @@ static int run_once(char *const argv[], int timeout_sec, capture *out,
     int status = 0;
     int finished = 0;
     int aborted = 0;
+    int io_error = 0;
 
     *timed_out = 0;
     *status_out = 0;
@@ -646,8 +933,8 @@ static int run_once(char *const argv[], int timeout_sec, capture *out,
         pid_t waited;
         struct timespec now;
 
-        (void)drain_pipe(pipe_fds[0], out);
-        (void)drain_pipe_tee(err_pipe_fds[0], err_out);
+        drain_pipe(pipe_fds[0], out, &io_error);
+        drain_pipe_tee(err_pipe_fds[0], err_out, &io_error);
         waited = waitpid(child, &status, WNOHANG);
         if (waited == child) {
             finished = 1;
@@ -706,6 +993,10 @@ static int run_once(char *const argv[], int timeout_sec, capture *out,
         close(exec_fds[0]);
     }
     if (aborted) {
+        /* Collect whatever the child managed to write before the teardown so
+         * an aborted partial bundle still carries the bytes it produced. */
+        drain_pipe(pipe_fds[0], out, &io_error);
+        drain_pipe_tee(err_pipe_fds[0], err_out, &io_error);
         close(pipe_fds[0]);
         close(err_pipe_fds[0]);
         *status_out = status;
@@ -723,13 +1014,17 @@ static int run_once(char *const argv[], int timeout_sec, capture *out,
         if (flags >= 0) {
             (void)fcntl(err_pipe_fds[0], F_SETFL, flags & ~O_NONBLOCK);
         }
-        (void)drain_pipe(pipe_fds[0], out);
-        (void)drain_pipe_tee(err_pipe_fds[0], err_out);
     }
+    /*
+     * A timeout leaves the descriptors non-blocking on purpose: drain what the
+     * killed child already wrote, then stop at EOF or EAGAIN.
+     */
+    drain_pipe(pipe_fds[0], out, &io_error);
+    drain_pipe_tee(err_pipe_fds[0], err_out, &io_error);
     close(pipe_fds[0]);
     close(err_pipe_fds[0]);
     *status_out = status;
-    return 0;
+    return io_error;
 }
 
 /*
@@ -760,44 +1055,55 @@ static int stderr_reports_auth(const capture *err) {
     return 0;
 }
 
-int sshc_exec(char *const argv[], int timeout_sec,
-              const sshc_sentinel_spec *sentinel, int *remote_rc) {
-    capture out = {0};
+int sshc_exec_capture(char *const argv[], int timeout_sec,
+                      const sshc_sentinel_spec *sentinel, int *remote_rc,
+                      FILE *stdout_sink) {
+    stdout_out out;
     capture err = {.limit = SSHC_STDERR_CAPTURE_LIMIT};
     int status = 0;
     int timed_out = 0;
     int exec_errno = 0;
     int rc;
+    int sink_rc;
     int exit_code;
     int auth_failed;
+    const char *prefix = sentinel != NULL ? sentinel->prefix : NULL;
 
     if (argv == NULL || argv[0] == NULL || remote_rc == NULL) {
         return EINVAL;
     }
+    stdout_out_init(&out, stdout_sink, prefix);
     rc = run_once(argv, timeout_sec, &out, &err, &status, &timed_out,
                   &exec_errno);
+    /* Flush the trailing partial line and the sink even on timeout/abort so a
+     * partial bundle is never lost. */
+    sink_rc = stdout_finish(&out);
     if (rc != 0) {
-        capture_free(&out);
+        stdout_out_free(&out);
         capture_free(&err);
         return rc;
     }
+    if (sink_rc != 0) {
+        stdout_out_free(&out);
+        capture_free(&err);
+        return sink_rc;
+    }
     if (exec_errno != 0) {
-        capture_free(&out);
+        stdout_out_free(&out);
         capture_free(&err);
         return exec_errno;
     }
     if (timed_out) {
-        capture_free(&out);
+        stdout_out_free(&out);
         capture_free(&err);
         return ETIMEDOUT;
     }
-    if (sentinel != NULL && sentinel->prefix != NULL &&
-        sentinel->prefix[0] != '\0') {
+    if (prefix != NULL && prefix[0] != '\0') {
         int value = 0;
 
-        if (parse_prefixed(&out, sentinel->prefix, &value)) {
+        if (stdout_sentinel_value(&out, prefix, &value)) {
             *remote_rc = value;
-            capture_free(&out);
+            stdout_out_free(&out);
             capture_free(&err);
             return 0;
         }
@@ -813,49 +1119,55 @@ int sshc_exec(char *const argv[], int timeout_sec,
     if (exit_code == 255) {
         if (sentinel != NULL && sentinel->reconnect_argv != NULL &&
             sentinel->reconnect_argv[0] != NULL) {
-            capture reconnect = {0};
+            stdout_out reconnect;
             capture reconnect_err = {.limit = SSHC_STDERR_CAPTURE_LIMIT};
             int reconnect_status = 0;
             int reconnect_timed_out = 0;
             int reconnect_exec_errno = 0;
             int value = 0;
 
+            stdout_out_init(&reconnect, NULL, NULL);
             rc = run_once(sentinel->reconnect_argv, timeout_sec, &reconnect,
                           &reconnect_err, &reconnect_status,
                           &reconnect_timed_out, &reconnect_exec_errno);
             if (reconnect_exec_errno != 0) {
-                capture_free(&reconnect);
+                stdout_out_free(&reconnect);
                 capture_free(&reconnect_err);
-                capture_free(&out);
+                stdout_out_free(&out);
                 capture_free(&err);
                 return reconnect_exec_errno;
             }
             if (rc == 0 && !reconnect_timed_out &&
-                parse_decimal(&reconnect, &value)) {
+                parse_decimal(&reconnect.buf, &value)) {
                 *remote_rc = value;
-                capture_free(&reconnect);
+                stdout_out_free(&reconnect);
                 capture_free(&reconnect_err);
-                capture_free(&out);
+                stdout_out_free(&out);
                 capture_free(&err);
                 return 0;
             }
-            capture_free(&reconnect);
+            stdout_out_free(&reconnect);
             capture_free(&reconnect_err);
             if (rc != 0) {
-                capture_free(&out);
+                stdout_out_free(&out);
                 capture_free(&err);
                 return rc;
             }
-            capture_free(&out);
+            stdout_out_free(&out);
             capture_free(&err);
             return auth_failed ? SSHC_EAUTH : ENOTCONN;
         }
-        capture_free(&out);
+        stdout_out_free(&out);
         capture_free(&err);
         return auth_failed ? SSHC_EAUTH : ENOTCONN;
     }
     *remote_rc = exit_code;
-    capture_free(&out);
+    stdout_out_free(&out);
     capture_free(&err);
     return 0;
+}
+
+int sshc_exec(char *const argv[], int timeout_sec,
+              const sshc_sentinel_spec *sentinel, int *remote_rc) {
+    return sshc_exec_capture(argv, timeout_sec, sentinel, remote_rc, NULL);
 }

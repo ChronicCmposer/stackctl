@@ -128,6 +128,21 @@ static int scp_fail;
 static int ssh_install_seen;
 static int cert_bucket_enabled;
 
+static int logs_collect_calls;
+static int logs_fail_rc;
+static logs_status logs_fail_status;
+static char logs_trigger[32];
+static char logs_instance_id[64];
+static char logs_public_ip[64];
+static char logs_bucket[256];
+static char logs_state_dir[600];
+static char logs_spec[INST_SPEC_MAX];
+static char logs_ssh_identity[INST_PATH_MAX];
+static char logs_known_hosts[600];
+static char logs_ssh_user[INST_USER_MAX];
+static int logs_ssh_port;
+static int logs_deadline;
+
 typedef struct run_capture {
     char instance_id[64];
     char instance_type[64];
@@ -605,6 +620,38 @@ static int fake_ddns(const char *host, const char *domain, const char *password,
     return 0;
 }
 
+static int fake_logs_collect(const logs_request *req,
+                            logs_ssh_capture_fn capture, s3_client *s3,
+                            logs_put_fn put, logs_result *out) {
+    (void)capture;
+    (void)s3;
+    (void)put;
+    log_call("logs_collect");
+    logs_collect_calls++;
+    snprintf(logs_trigger, sizeof logs_trigger, "%s",
+             req->trigger != NULL ? req->trigger : "");
+    snprintf(logs_instance_id, sizeof logs_instance_id, "%s", req->instance_id);
+    snprintf(logs_public_ip, sizeof logs_public_ip, "%s", req->public_ip);
+    snprintf(logs_bucket, sizeof logs_bucket, "%s",
+             req->artifact_bucket != NULL ? req->artifact_bucket : "");
+    snprintf(logs_state_dir, sizeof logs_state_dir, "%s", req->state_dir);
+    snprintf(logs_spec, sizeof logs_spec, "%s",
+             req->spec_json != NULL ? req->spec_json : "");
+    snprintf(logs_ssh_identity, sizeof logs_ssh_identity, "%s",
+             req->ssh_identity != NULL ? req->ssh_identity : "");
+    snprintf(logs_known_hosts, sizeof logs_known_hosts, "%s",
+             req->known_hosts != NULL ? req->known_hosts : "");
+    snprintf(logs_ssh_user, sizeof logs_ssh_user, "%s",
+             req->ssh_user != NULL ? req->ssh_user : "");
+    logs_ssh_port = req->ssh_port;
+    logs_deadline = req->deadline_sec;
+    out->status = logs_fail_status;
+    if (logs_fail_rc != 0) {
+        snprintf(out->error, sizeof out->error, "%s", "collector failed");
+    }
+    return logs_fail_rc;
+}
+
 /* --- harness ------------------------------------------------------------- */
 
 static void reset_all(void) {
@@ -660,6 +707,20 @@ static void reset_all(void) {
     cert_bucket_enabled = 0;
     captured_reconnect = 0;
     run_called = 0;
+    logs_collect_calls = 0;
+    logs_fail_rc = 0;
+    logs_fail_status = LOGS_STATUS_OK;
+    memset(logs_trigger, 0, sizeof logs_trigger);
+    memset(logs_instance_id, 0, sizeof logs_instance_id);
+    memset(logs_public_ip, 0, sizeof logs_public_ip);
+    memset(logs_bucket, 0, sizeof logs_bucket);
+    memset(logs_state_dir, 0, sizeof logs_state_dir);
+    memset(logs_spec, 0, sizeof logs_spec);
+    memset(logs_ssh_identity, 0, sizeof logs_ssh_identity);
+    memset(logs_known_hosts, 0, sizeof logs_known_hosts);
+    memset(logs_ssh_user, 0, sizeof logs_ssh_user);
+    logs_ssh_port = 0;
+    logs_deadline = 0;
 }
 
 static void add_instance(const char *id, const char *state, const char *ip,
@@ -725,6 +786,7 @@ static void make_runtime(instance_runtime *rt, instance_services *svc) {
     svc->dns_record_exists = fake_dns_record_exists;
     svc->dns_a_record = fake_dns;
     svc->ddns_update = fake_ddns;
+    svc->logs_collect = fake_logs_collect;
 
     instance_runtime_init(rt, &cfg, NULL, svc, 0, 0, 0);
     rt->dns_attempts = 2;
@@ -1490,6 +1552,219 @@ static void test_pin_failure_is_exit3(void) {
     free_runtime(&rt);
 }
 
+/* A failing launch with a known IP and a state store: pin EPERM reaches
+ * launch_fail after new_ip is set, so the collector is exercised. */
+static int failing_launch_with_state(instance_runtime *rt, instance_services *svc,
+                                     state_store *store) {
+    launch_options opts = default_options();
+
+    make_runtime(rt, svc);
+    rt->state = store;
+    snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
+    pin_fail = EPERM;
+    return launch_execute(rt, &opts);
+}
+
+static void test_launch_failure_collects_before_terminate(void) {
+    instance_runtime rt;
+    instance_services svc;
+    state_store *store;
+    char root[256];
+    int rc;
+
+    reset_all();
+    store = open_temp_state(root, sizeof root);
+    CHECK(store != NULL, "temp state store opens");
+    if (store == NULL) {
+        return;
+    }
+    rc = failing_launch_with_state(&rt, &svc, store);
+
+    CHECK(rc == CLI_EXIT_VERIFY, "pin failure still exits 3");
+    CHECK(logs_collect_calls == 1, "the collector runs once");
+    CHECK(called_before("logs_collect", "terminate_instances"),
+          "logs are collected before the instance is terminated");
+    CHECK(terminated("i-new"),
+          "the instance is still terminated after collection");
+    free_runtime(&rt);
+    close_temp_state(store, root);
+}
+
+static void test_launch_failure_request_fields(void) {
+    instance_runtime rt;
+    instance_services svc;
+    state_store *store;
+    char root[256];
+    char expected_state_dir[600];
+    int rc;
+
+    reset_all();
+    store = open_temp_state(root, sizeof root);
+    CHECK(store != NULL, "temp state store opens");
+    if (store == NULL) {
+        return;
+    }
+    snprintf(expected_state_dir, sizeof expected_state_dir, "%s",
+             state_dir(store));
+    rc = failing_launch_with_state(&rt, &svc, store);
+
+    CHECK(rc == CLI_EXIT_VERIFY, "pin failure still exits 3");
+    CHECK(strcmp(logs_trigger, "launch-fail") == 0,
+          "request trigger is launch-fail");
+    CHECK(logs_deadline == 30, "request deadline is 30 seconds");
+    CHECK(strcmp(logs_bucket, "demo-bucket") == 0,
+          "request carries the resolved ArtifactBucketName");
+    CHECK(strcmp(logs_instance_id, "i-new") == 0,
+          "request names the new instance");
+    CHECK(strcmp(logs_public_ip, "198.51.100.50") == 0,
+          "request carries the new instance public IP");
+    CHECK(strcmp(logs_state_dir, expected_state_dir) == 0,
+          "request carries the state directory");
+    CHECK(strcmp(logs_ssh_user, "ec2-user") == 0 && logs_ssh_port == 22,
+          "request carries the SSH user and port");
+    free_runtime(&rt);
+    close_temp_state(store, root);
+}
+
+static void test_collection_failure_preserves_exit_code(void) {
+    instance_runtime rt;
+    instance_services svc;
+    state_store *store;
+    char root[256];
+    int rc;
+
+    reset_all();
+    store = open_temp_state(root, sizeof root);
+    CHECK(store != NULL, "temp state store opens");
+    if (store == NULL) {
+        return;
+    }
+    logs_fail_rc = EIO;
+    logs_fail_status = LOGS_STATUS_SSH_FAILED;
+    rc = failing_launch_with_state(&rt, &svc, store);
+
+    CHECK(rc == CLI_EXIT_VERIFY,
+          "a collection failure leaves the launch failure code unchanged");
+    CHECK(terminated("i-new"),
+          "a collection failure does not prevent termination");
+    CHECK(stream_contains(rt.err, "log collection for i-new failed"),
+          "a collection failure is warned, not fatal");
+    free_runtime(&rt);
+    close_temp_state(store, root);
+}
+
+static void test_collection_failure_does_not_mask_cleanup_failure(void) {
+    instance_runtime rt;
+    instance_services svc;
+    state_store *store;
+    char root[256];
+    int rc;
+
+    reset_all();
+    store = open_temp_state(root, sizeof root);
+    CHECK(store != NULL, "temp state store opens");
+    if (store == NULL) {
+        return;
+    }
+    logs_fail_rc = EIO;
+    logs_fail_status = LOGS_STATUS_SSH_FAILED;
+    terminate_timeout = 1;
+    rc = failing_launch_with_state(&rt, &svc, store);
+
+    CHECK(rc == CLI_EXIT_CLEANUP,
+          "termination failure still maps to exit 5 despite collection failure");
+    free_runtime(&rt);
+    close_temp_state(store, root);
+}
+
+static void test_collection_skipped_without_collector(void) {
+    instance_runtime rt;
+    instance_services svc;
+    state_store *store;
+    char root[256];
+    int rc;
+
+    reset_all();
+    store = open_temp_state(root, sizeof root);
+    CHECK(store != NULL, "temp state store opens");
+    if (store == NULL) {
+        return;
+    }
+    make_runtime(&rt, &svc);
+    rt.state = store;
+    rt.svc.logs_collect = NULL;
+    snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
+    pin_fail = EPERM;
+    {
+        launch_options opts = default_options();
+        rc = launch_execute(&rt, &opts);
+    }
+
+    CHECK(rc == CLI_EXIT_VERIFY, "no-collector failure still exits 3");
+    CHECK(logs_collect_calls == 0, "NULL collector is skipped");
+    CHECK(terminated("i-new"), "termination still happens");
+    free_runtime(&rt);
+    close_temp_state(store, root);
+}
+
+static void test_collection_skipped_when_ip_unknown(void) {
+    instance_runtime rt;
+    instance_services svc;
+    launch_options opts = default_options();
+    state_store *store;
+    char root[256];
+    int rc;
+
+    reset_all();
+    store = open_temp_state(root, sizeof root);
+    CHECK(store != NULL, "temp state store opens");
+    if (store == NULL) {
+        return;
+    }
+    make_runtime(&rt, &svc);
+    rt.state = store;
+    snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
+    wait_timeout = 1;
+
+    rc = launch_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_LAUNCH, "waiter failure exits 4");
+    CHECK(logs_collect_calls == 0, "unknown public IP skips collection");
+    CHECK(terminated("i-new"), "the unready instance is still terminated");
+    free_runtime(&rt);
+    close_temp_state(store, root);
+}
+
+static void test_collection_skipped_when_kept(void) {
+    instance_runtime rt;
+    instance_services svc;
+    launch_options opts = default_options();
+    state_store *store;
+    char root[256];
+    int rc;
+
+    reset_all();
+    store = open_temp_state(root, sizeof root);
+    CHECK(store != NULL, "temp state store opens");
+    if (store == NULL) {
+        return;
+    }
+    make_runtime(&rt, &svc);
+    rt.state = store;
+    snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
+    pin_fail = EPERM;
+    opts.keep_on_failure = 1;
+
+    rc = launch_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_VERIFY, "--keep-on-failure still exits 3");
+    CHECK(logs_collect_calls == 0,
+          "a kept instance is not collected (it is not being terminated)");
+    CHECK(!terminated("i-new"), "a kept instance is not terminated");
+    free_runtime(&rt);
+    close_temp_state(store, root);
+}
+
 static void test_binding_write_failure_announced(void) {
     instance_runtime rt;
     instance_services svc;
@@ -2166,6 +2441,13 @@ int main(void) {
     test_keep_on_failure_keeps_instance();
     test_hostkey_mismatch_is_exit3();
     test_pin_failure_is_exit3();
+    test_launch_failure_collects_before_terminate();
+    test_launch_failure_request_fields();
+    test_collection_failure_preserves_exit_code();
+    test_collection_failure_does_not_mask_cleanup_failure();
+    test_collection_skipped_without_collector();
+    test_collection_skipped_when_ip_unknown();
+    test_collection_skipped_when_kept();
     test_binding_write_failure_announced();
     test_manifest_selection_honors_variant();
     test_manifest_ambiguity_is_exit1();

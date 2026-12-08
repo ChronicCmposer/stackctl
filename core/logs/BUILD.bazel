@@ -1,0 +1,76 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# core/logs — local-first log collection over an agentless SSH pull (CONTRACT
+# §4-§7). The remote Python collector is embedded hermetically into the binary.
+cc_binary(
+    name = "embed",
+    srcs = ["embed.c"],
+    copts = [
+        "-std=gnu23",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+genrule(
+    name = "collector_py_c",
+    srcs = ["collector.py"],
+    outs = ["collector_py.c"],
+    cmd = "$(execpath :embed) $(execpath collector.py) > $@",
+    tools = [":embed"],
+)
+
+cc_library(
+    name = "logs",
+    srcs = [
+        "logs.c",
+        ":collector_py_c",
+    ],
+    hdrs = [
+        "collector_py.h",
+        "logs.h",
+        "logs_internal.h",
+    ],
+    copts = [
+        "-std=gnu23",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    features = ["-supports_dynamic_linker"],
+    linkstatic = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//core/s3",
+        "//core/ssh",
+        "@yyjson",
+    ],
+)
+
+cc_test(
+    name = "collect_test",
+    srcs = ["logs_test.c"],
+    copts = [
+        "-std=gnu23",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    features = ["-supports_dynamic_linker"],
+    linkopts = ["-static"],
+    linkstatic = True,
+    deps = [
+        ":logs",
+        "@yyjson",
+    ],
+)
+
+sh_test(
+    name = "collector_py_test",
+    srcs = ["collector_py_test.sh"],
+    args = ["$(rootpath collector.py)"],
+    data = ["collector.py"],
+)

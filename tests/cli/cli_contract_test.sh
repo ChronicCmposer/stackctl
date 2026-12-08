@@ -41,6 +41,14 @@ expect_exit 1 "$binary" frobnicate
 
 # `--project` is mandatory for every verb.
 expect_exit 1 "$binary" status
+expect_exit 1 "$binary" logs
+
+# `--help` lists every frozen verb, including the logs collector.
+help_output="$("$binary" --help)"
+case "$help_output" in
+    *logs*) ;;
+    *) fail "--help omits the logs verb" ;;
+esac
 
 # A missing config directory is a usage error.
 expect_exit 1 "$binary" --project "$(mktemp -d)/absent" status

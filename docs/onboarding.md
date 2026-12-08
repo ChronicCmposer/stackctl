@@ -119,7 +119,7 @@ deploy/aws/.env.*
 !deploy/aws/.env.example
 ```
 
-The allowlist has 36 keys in v0.1.1. Unknown keys are hard errors, and validation
+The allowlist has 37 keys. Unknown keys are hard errors, and validation
 is fail-closed **before any AWS call**. A complete starting `.env.example`:
 
 ```dotenv
@@ -158,6 +158,9 @@ SERVICE_UNIT=demo.service
 INGRESS_TCP=443
 INGRESS_UDP=
 
+# LOG_SOURCE_SPEC is optional inline JSON for log collection; empty uses built-in discovery.
+LOG_SOURCE_SPEC=
+
 # DDNS_HOST and DDNS_DOMAIN must be set together.
 # DDNS_HOST=play
 # DDNS_DOMAIN=example.com
@@ -189,6 +192,9 @@ Rules that catch new maintainers:
   with exit 1 before any AWS call.
 - A sibling `.env.<region>` must declare `REGION=<region>` exactly. Plain `.env`
   must not declare a region whose variant file exists.
+- `LOG_SOURCE_SPEC` is optional inline JSON (at most 16384 bytes) selecting the
+  sources collected by `logs collect` and cleanup collection; empty uses the
+  collector's built-in generic discovery spec.
 
 Copy the example and fill in local values:
 

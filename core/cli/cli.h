@@ -196,7 +196,7 @@ typedef struct cli_ctx cli_ctx;
 /*
  * Parse the command line, load + validate the project config, open the state
  * store, and acquire the coarse project lock according to the verb's policy
- * (`status` and help/version are lockless; the seven mutating verbs lock).
+ * (`status` and help/version are lockless; the eight mutating verbs lock).
  * Installs the first-signal/second-signal SIGINT/SIGTERM handlers.
  *
  * For `--help`/`--version` no project, config, state or lock is required.
@@ -250,7 +250,7 @@ typedef struct cli_command {
 const cli_command *cli_command_find(const cli_command *commands, size_t count,
                                     const char *name);
 
-/* Non-zero when `verb` is one of the eight frozen verb names. */
+/* Non-zero when `verb` is one of the nine frozen verb names. */
 int cli_verb_known(const char *verb);
 
 /* Non-zero when `verb` mutates and therefore requires the project lock. */
@@ -268,6 +268,7 @@ int cli_cmd_terminate(cli_ctx *ctx);
 int cli_cmd_status(cli_ctx *ctx);
 int cli_cmd_start(cli_ctx *ctx);
 int cli_cmd_stop(cli_ctx *ctx);
+int cli_cmd_logs(cli_ctx *ctx);
 
 /* ------------------------------------------------------------------------- */
 /* Output                                                                    */

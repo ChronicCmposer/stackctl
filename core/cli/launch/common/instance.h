@@ -29,6 +29,7 @@
 #include "core/ec2/ec2.h"
 #include "core/iam/iam.h"
 #include "core/knownhosts/knownhosts.h"
+#include "core/logs/logs.h"
 #include "core/s3/s3.h"
 #include "core/ssh/ssh.h"
 #include "core/ssm/ssm.h"
@@ -61,6 +62,7 @@ extern "C" {
 #define INST_SHA_MAX 65
 #define INST_FQDN_MAX 512
 #define INST_FINGERPRINT_MAX 128
+#define INST_SPEC_MAX 16384
 
 /*
  * The subset of the validated project config the instance verbs need, copied
@@ -93,6 +95,7 @@ typedef struct instance_config {
     int ddns_onbox;
     char bucket_modules[INST_BUCKETS_MAX];
     char ip_echo_url[INST_URL_MAX];
+    char log_source_spec[INST_SPEC_MAX];
     /* Repo root is needed by deploy only; the instance verbs do not use it. */
 } instance_config;
 
@@ -101,6 +104,13 @@ typedef struct instance_config {
  * success or EINVAL when `ctx`/`out` is NULL.
  */
 int instance_config_from_ctx(const cli_ctx *ctx, instance_config *out);
+/*
+ * Copy an inline LOG_SOURCE_SPEC into its fixed buffer. Every other config
+ * field is emptied on over-capacity; the inline spec is instead truncated to
+ * INST_SPEC_MAX-1 bytes + NUL so the collector receives invalid, truncated
+ * JSON and reports INVALID (CONTRACT §2).
+ */
+void instance_copy_log_source_spec(char dst[INST_SPEC_MAX], const char *src);
 
 /* True when `key` is present and non-empty in `cfg`. */
 bool instance_config_has(const instance_config *cfg, const char *key);
@@ -181,6 +191,10 @@ typedef struct instance_services {
 
     /* STS identity guard (status). NULL in tests that do not exercise it. */
     int (*iam_get_caller_identity)(aws_ctx *, char **, char **, char **);
+
+    /* Collector for terminate/launch-failure. NULL => skip collection (tests). */
+    int (*logs_collect)(const logs_request *, logs_ssh_capture_fn, s3_client *,
+                        logs_put_fn, logs_result *);
 } instance_services;
 
 /*

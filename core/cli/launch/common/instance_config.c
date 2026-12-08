@@ -21,6 +21,21 @@ static void copy_field(char *dst, size_t cap, const char *src) {
     memcpy(dst, src, strlen(src) + 1);
 }
 
+void instance_copy_log_source_spec(char dst[INST_SPEC_MAX], const char *src) {
+    size_t len;
+
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    len = strlen(src);
+    if (len >= INST_SPEC_MAX) {
+        len = INST_SPEC_MAX - 1;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 static int parse_bool(const char *value) {
     if (value == NULL) {
         return 0;
@@ -94,6 +109,8 @@ int instance_config_from_ctx(const cli_ctx *ctx, instance_config *out) {
                config_get(cfg, "BUCKET_MODULES"));
     copy_field(out->ip_echo_url, sizeof out->ip_echo_url,
                config_get(cfg, "IP_ECHO_URL"));
+    instance_copy_log_source_spec(out->log_source_spec,
+                                  config_get(cfg, "LOG_SOURCE_SPEC"));
     return 0;
 }
 
