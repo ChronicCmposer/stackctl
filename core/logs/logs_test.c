@@ -12,7 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "collector_py.h"
@@ -208,18 +210,226 @@ static int test_redaction(void) {
     return 0;
 }
 
+static int b64_digit(char c) {
+    if (c >= 'A' && c <= 'Z') {
+        return c - 'A';
+    }
+    if (c >= 'a' && c <= 'z') {
+        return c - 'a' + 26;
+    }
+    if (c >= '0' && c <= '9') {
+        return c - '0' + 52;
+    }
+    if (c == '+') {
+        return 62;
+    }
+    if (c == '/') {
+        return 63;
+    }
+    return -1;
+}
+
+/* Decode standard base64 into a NUL-terminated heap string. */
+static char *b64_decode(const char *in, size_t *len_out) {
+    size_t n = strlen(in);
+    char *out;
+    size_t o = 0;
+
+    if (n % 4 != 0) {
+        return NULL;
+    }
+    out = malloc(n / 4 * 3 + 1);
+    if (out == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i += 4) {
+        int a = b64_digit(in[i]);
+        int b = b64_digit(in[i + 1]);
+        int c = in[i + 2] == '=' ? 0 : b64_digit(in[i + 2]);
+        int d = in[i + 3] == '=' ? 0 : b64_digit(in[i + 3]);
+
+        if (a < 0 || b < 0 || c < 0 || d < 0 ||
+            (in[i + 2] == '=' && in[i + 3] != '=')) {
+            free(out);
+            return NULL;
+        }
+        uint32_t triple = ((uint32_t)a << 18) | ((uint32_t)b << 12) |
+                          ((uint32_t)c << 6) | (uint32_t)d;
+
+        out[o++] = (char)((triple >> 16) & 0xffu);
+        if (in[i + 2] != '=') {
+            out[o++] = (char)((triple >> 8) & 0xffu);
+        }
+        if (in[i + 3] != '=') {
+            out[o++] = (char)(triple & 0xffu);
+        }
+    }
+    out[o] = '\0';
+    *len_out = o;
+    return out;
+}
+
 static int test_build_command(void) {
     char *cmd = NULL;
+    const char *marker = "STACKCTL_LOG_PY_B64=";
+    const char *start;
+    const char *end;
+    char *py_b64;
+    char *decoded;
+    size_t py_b64_len;
+    size_t decoded_len;
 
     CHECK(logs_build_remote_command("{\"version\":1,\"sources\":[]}", 1024,
                                     &cmd) == 0);
     CHECK(cmd != NULL);
     CHECK(strstr(cmd, "sudo env STACKCTL_LOG_SPEC_B64=") != NULL);
     CHECK(strstr(cmd, "STACKCTL_LOG_MAX_BYTES=1024") != NULL);
-    CHECK(strstr(cmd, "python3 - <<'STACKCTL_LOG_PY'\n") != NULL);
-    CHECK(strstr(cmd, "\nSTACKCTL_LOG_PY\n") != NULL);
     CHECK(strstr(cmd, "eyJ2ZXJzaW9uIjoxLCJzb3VyY2VzIjpbXX0=") != NULL);
+    CHECK(strstr(cmd, "<<") == NULL);
+    CHECK(strstr(cmd, "bash -c ") != NULL);
+
+    start = strstr(cmd, marker);
+    CHECK(start != NULL);
+    start += strlen(marker);
+    end = strchr(start, ' ');
+    CHECK(end != NULL);
+    py_b64_len = (size_t)(end - start);
+    py_b64 = malloc(py_b64_len + 1);
+    CHECK(py_b64 != NULL);
+    memcpy(py_b64, start, py_b64_len);
+    py_b64[py_b64_len] = '\0';
+
+    decoded = b64_decode(py_b64, &decoded_len);
+    free(py_b64);
+    CHECK(decoded != NULL);
+    CHECK(decoded_len == strlen(logs_collector_py));
+    CHECK(memcmp(decoded, logs_collector_py, decoded_len) == 0);
+    free(decoded);
     free(cmd);
+    return 0;
+}
+
+static int write_executable(const char *path, const char *body) {
+    FILE *file = fopen(path, "wb");
+
+    if (file == NULL) {
+        return 1;
+    }
+    if (fputs(body, file) == EOF) {
+        fclose(file);
+        return 1;
+    }
+    if (fclose(file) != 0) {
+        return 1;
+    }
+    return chmod(path, 0700) == 0 ? 0 : 1;
+}
+
+/*
+ * Behavioral proof: parse the generated command with /bin/sh and stub
+ * sudo/bash/python3 on PATH. The stubs prove the chain reaches python3 with
+ * the bootstrap code and the spec/script environment intact; the script env is
+ * decoded and compared byte-for-byte with the embedded collector.
+ */
+static int test_command_shell_exec(void) {
+    char dir_template[] = "/tmp/stackctl_logs_cmd_XXXXXX";
+    char *dir = mkdtemp(dir_template);
+    char bin[512];
+    char sudo_path[576];
+    char bash_path[576];
+    char python_path[576];
+    char out_base[576];
+    char argv_path[640];
+    char env_path[640];
+    char run_path[640];
+    char *cmd = NULL;
+    char *argv_data = NULL;
+    char *env_data = NULL;
+    char *py_b64;
+    char *py_b64_start;
+    char *py_b64_end;
+    char *decoded;
+    size_t argv_len;
+    size_t env_len;
+    size_t decoded_len;
+    int status;
+
+    CHECK(dir != NULL);
+    CHECK(snprintf(bin, sizeof bin, "%s/bin", dir) < (int)sizeof bin);
+    CHECK(mkdir(bin, 0700) == 0);
+    CHECK(snprintf(sudo_path, sizeof sudo_path, "%s/sudo", bin) <
+          (int)sizeof sudo_path);
+    CHECK(snprintf(bash_path, sizeof bash_path, "%s/bash", bin) <
+          (int)sizeof bash_path);
+    CHECK(snprintf(python_path, sizeof python_path, "%s/python3", bin) <
+          (int)sizeof python_path);
+    CHECK(snprintf(out_base, sizeof out_base, "%s/record", dir) <
+          (int)sizeof out_base);
+    CHECK(snprintf(argv_path, sizeof argv_path, "%s.argv", out_base) <
+          (int)sizeof argv_path);
+    CHECK(snprintf(env_path, sizeof env_path, "%s.env", out_base) <
+          (int)sizeof env_path);
+
+    CHECK(write_executable(sudo_path, "#!/bin/sh\nexec \"$@\"\n") == 0);
+    CHECK(write_executable(bash_path,
+                           "#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n") == 0);
+    CHECK(write_executable(
+              python_path,
+              "#!/bin/sh\n"
+              "printf '%s\\n' \"$@\" > \"$STACKCTL_TEST_OUT.argv\"\n"
+              "env > \"$STACKCTL_TEST_OUT.env\"\n"
+              "exit 0\n") == 0);
+
+    CHECK(setenv("STACKCTL_TEST_OUT", out_base, 1) == 0);
+    CHECK(snprintf(run_path, sizeof run_path, "%s:/usr/bin:/bin", bin) <
+          (int)sizeof run_path);
+    CHECK(setenv("PATH", run_path, 1) == 0);
+
+    CHECK(logs_build_remote_command("{\"version\":1,\"sources\":[]}", 1024,
+                                    &cmd) == 0);
+    status = system(cmd);
+    free(cmd);
+    CHECK(status != -1);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+
+    CHECK(read_all(argv_path, &argv_data, &argv_len) == 0);
+    CHECK(read_all(env_path, &env_data, &env_len) == 0);
+    (void)argv_len;
+    (void)env_len;
+    CHECK(strncmp(argv_data, "-c\n", 3) == 0);
+    CHECK(strstr(argv_data, "STACKCTL_LOG_PY_B64") != NULL);
+    CHECK(strstr(env_data,
+                 "STACKCTL_LOG_SPEC_B64=eyJ2ZXJzaW9uIjoxLCJzb3VyY2VzIjpbXX0=") !=
+          NULL);
+    CHECK(strstr(env_data, "STACKCTL_LOG_MAX_BYTES=1024") != NULL);
+
+    py_b64_start = strstr(env_data, "STACKCTL_LOG_PY_B64=");
+    CHECK(py_b64_start != NULL);
+    py_b64_start += strlen("STACKCTL_LOG_PY_B64=");
+    py_b64_end = strchr(py_b64_start, '\n');
+    CHECK(py_b64_end != NULL);
+    py_b64 = malloc((size_t)(py_b64_end - py_b64_start) + 1);
+    CHECK(py_b64 != NULL);
+    memcpy(py_b64, py_b64_start, (size_t)(py_b64_end - py_b64_start));
+    py_b64[py_b64_end - py_b64_start] = '\0';
+
+    decoded = b64_decode(py_b64, &decoded_len);
+    free(py_b64);
+    CHECK(decoded != NULL);
+    CHECK(decoded_len == strlen(logs_collector_py));
+    CHECK(memcmp(decoded, logs_collector_py, decoded_len) == 0);
+    free(decoded);
+    free(argv_data);
+    free(env_data);
+
+    unlink(argv_path);
+    unlink(env_path);
+    unlink(sudo_path);
+    unlink(bash_path);
+    unlink(python_path);
+    rmdir(bin);
+    rmdir(dir);
     return 0;
 }
 
@@ -493,6 +703,7 @@ int main(void) {
     } tests[] = {
         {"redaction", test_redaction},
         {"build_command", test_build_command},
+        {"command_shell_exec", test_command_shell_exec},
         {"run_id", test_run_id},
         {"embedded_collector", test_embedded_collector},
         {"success_upload", test_success_upload},

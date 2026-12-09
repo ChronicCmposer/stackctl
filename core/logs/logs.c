@@ -296,12 +296,29 @@ int logs_redact_line(const char *in, char *out, size_t out_size) {
 /* remote command                                                         */
 /* ---------------------------------------------------------------------- */
 
+/*
+ * Remote invocation shape. The login shell parses the whole string, so no
+ * construct may be shell-specific: every token is either a plain word, a
+ * base64 value (safe alphabet), or a single-quoted argument containing only
+ * double quotes and backslashes, all valid in sh, bash, fish and csh. The
+ * single-quoted payload re-execs bash explicitly, then runs a tiny Python
+ * bootstrap that decodes the embedded collector from the environment and
+ * execs it, keeping the collector's stdout/stderr and exit code intact.
+ */
+#define LOGS_REMOTE_BOOTSTRAP                                                  \
+    "bash -c 'python3 -c \"import base64,os;"                                \
+    "exec(base64.b64decode(os.environ[\\\"STACKCTL_LOG_PY_B64\\\"],"    \
+    "validate=True))\"'"
+
 int logs_build_remote_command(const char *spec_json, size_t max_bytes,
                               char **cmd_out) {
+    static const char format[] =
+        "sudo env STACKCTL_LOG_SPEC_B64=%s STACKCTL_LOG_MAX_BYTES=%zu "
+        "STACKCTL_LOG_PY_B64=%s " LOGS_REMOTE_BOOTSTRAP;
     char *encoded = NULL;
+    char *py_encoded = NULL;
     char *command = NULL;
-    size_t needed;
-    size_t cap;
+    int len;
     int rc;
 
     if (cmd_out == NULL) {
@@ -316,21 +333,29 @@ int logs_build_remote_command(const char *spec_json, size_t max_bytes,
     if (rc != 0) {
         return rc;
     }
-    needed = strlen("sudo env STACKCTL_LOG_SPEC_B64= ") +
-             strlen(" STACKCTL_LOG_MAX_BYTES= ") + strlen(" python3 - <<'STACKCTL_LOG_PY'\n") +
-             strlen("\nSTACKCTL_LOG_PY\n") + strlen(logs_collector_py) + strlen(encoded) + 64;
-    command = malloc(needed);
+    rc = logs_base64_encode((const unsigned char *)logs_collector_py,
+                            strlen(logs_collector_py), &py_encoded);
+    if (rc != 0) {
+        free(encoded);
+        return rc;
+    }
+    len = snprintf(NULL, 0, format, encoded, max_bytes, py_encoded);
+    if (len < 0) {
+        free(encoded);
+        free(py_encoded);
+        return EINVAL;
+    }
+    command = malloc((size_t)len + 1);
     if (command == NULL) {
         free(encoded);
+        free(py_encoded);
         return ENOMEM;
     }
-    cap = needed;
-    rc = snprintf(command, cap,
-                  "sudo env STACKCTL_LOG_SPEC_B64=%s STACKCTL_LOG_MAX_BYTES=%zu "
-                  "python3 - <<'STACKCTL_LOG_PY'\n%s\nSTACKCTL_LOG_PY\n",
-                  encoded, max_bytes, logs_collector_py);
+    rc = snprintf(command, (size_t)len + 1, format, encoded, max_bytes,
+                  py_encoded);
     free(encoded);
-    if (rc < 0 || (size_t)rc >= cap) {
+    free(py_encoded);
+    if (rc < 0 || rc > len) {
         free(command);
         return ENOMEM;
     }

@@ -493,8 +493,10 @@ logs collect --instance-id <id>
 Pulls one Project-tagged instance's logs over an agentless SSH session, redacts
 them, and writes a redacted `bundle.log` plus a `manifest.json` locally before
 optionally uploading a copy to the artifact bucket. The target host must have
-`python3`; a missing interpreter degrades the run to partial instead of
-aborting.
+`bash` and `python3`; a missing `bash` or interpreter degrades the run to
+partial instead of aborting. The remote command is parsed by the SSH login
+shell, so it avoids shell-specific syntax (no heredoc) and explicitly re-execs
+`bash`.
 
 The local copy is written first, always. It lives under
 `$XDG_STATE_HOME/stackctl/<project>.<region>/logs/<instance-id>/<run-id>/`

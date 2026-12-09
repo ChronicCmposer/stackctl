@@ -106,8 +106,11 @@ const char *logs_status_name(logs_status status);
 - `logs_collect` returns 0 on a completed attempt for all statuses except `LOGS_STATUS_INVALID`/`LOGS_STATUS_NOMEM`/internal errors, which return non-zero errno-style; the authoritative outcome is `out->status`.
 - The Python collector source is `core/logs/collector.py` in the same lane; embed it into the binary hermetically (Bazel genrule producing a C string header is acceptable; the generated symbol is `extern const char logs_collector_py[];`). Add a unit test asserting the embedded string contains `STACKCTL_LOG_SPEC_B64` and `def main`.
 - `logs_build_remote_command` builds exactly:
-  `sudo env STACKCTL_LOG_SPEC_B64=<base64(spec_or_empty)> STACKCTL_LOG_MAX_BYTES=<n> python3 - <<'STACKCTL_LOG_PY'\n<collector.py>\nSTACKCTL_LOG_PY\n`
-  Use a base64 implementation local to `core/logs` (do NOT depend on `instance_common`; that would create a cycle).
+  `sudo env STACKCTL_LOG_SPEC_B64=<base64(spec_or_empty)> STACKCTL_LOG_MAX_BYTES=<n> STACKCTL_LOG_PY_B64=<base64(collector.py)> bash -c 'python3 -c "..."'`
+  where the quoted bootstrap decodes `STACKCTL_LOG_PY_B64` and execs the collector. The command contains no
+  heredoc and is valid under any login shell (sh, bash, fish, csh); it explicitly re-execs `bash` and fails
+  loudly if `bash` is absent. Use a base64 implementation local to `core/logs` (do NOT depend on
+  `instance_common`; that would create a cycle).
 - `logs_run_id_now`: UTC `%Y%m%dT%H%M%SZ`.
 - `logs_redact_line`: see section 8.
 
@@ -136,7 +139,7 @@ Manifest EXACT keys (JSON object):
 
 ## 6. Remote Python collector contract (`core/logs/collector.py`)
 
-- Runs under `sudo` via `python3 -` with the script on stdin (heredoc). Reads spec from env `STACKCTL_LOG_SPEC_B64` (standard base64; empty/absent => built-in default spec). Reads the byte cap from env `STACKCTL_LOG_MAX_BYTES` (decimal; default 536870912).
+- Runs under `sudo` after an explicit `bash` re-exec, via a tiny `python3 -c` bootstrap that base64-decodes the embedded collector from env `STACKCTL_LOG_PY_B64` and execs it. There is no heredoc, so the command parses under any login shell; a missing `bash` fails loudly. Reads spec from env `STACKCTL_LOG_SPEC_B64` (standard base64; empty/absent => built-in default spec). Reads the byte cap from env `STACKCTL_LOG_MAX_BYTES` (decimal; default 536870912).
 - Emits framed UTF-8 text on stdout only. stderr is diagnostics (forwarded to the operator) and must contain no secrets.
 - Exit codes: 0 = ran (even if some sources missing/errored); 2 = invalid spec/unknown type; 4 = no sources. Any non-zero is treated by stackctl as `PARTIAL`.
 - Spec schema v1 (unknown keys ignored):

@@ -95,7 +95,7 @@ int logs_run_id_now(char out[LOGS_RUN_ID_MAX]);
 /* Redact one line (CONTRACT §7). Returns 0, or a non-zero errno-style code. */
 int logs_redact_line(const char *in, char *out, size_t out_size);
 
-/* Build the heredoc remote command; heap-owned result in `*cmd_out`. */
+/* Build the shell-neutral remote command; heap-owned result in `*cmd_out`. */
 int logs_build_remote_command(const char *spec_json, size_t max_bytes,
                               char **cmd_out);
 
