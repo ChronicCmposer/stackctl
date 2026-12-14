@@ -701,6 +701,7 @@ typedef struct dfake {
 
     int provenance_rc;
     char provenance_tag[64];
+    char provenance_commit[65];
     int freshness_rc;
     int rel_exists;
     int rel_exists_rc;
@@ -774,7 +775,8 @@ static void d_cfn_destroy(void *ud, cfn_client *client) {
 }
 
 static int d_provenance(void *ud, const char *repo_root, int allow_dirty,
-                        char *tag, size_t cap) {
+                        char *tag, size_t tag_cap, char *commit,
+                        size_t commit_cap) {
     dfake *f = ud;
 
     (void)repo_root;
@@ -783,7 +785,8 @@ static int d_provenance(void *ud, const char *repo_root, int allow_dirty,
     if (f->provenance_rc != 0) {
         return f->provenance_rc;
     }
-    snprintf(tag, cap, "%s", f->provenance_tag);
+    snprintf(tag, tag_cap, "%s", f->provenance_tag);
+    snprintf(commit, commit_cap, "%s", f->provenance_commit);
     return 0;
 }
 
@@ -1107,6 +1110,8 @@ static void deploy_base(dfake *f) {
     f->stack_present = 0;
     f->change_count = 1;
     snprintf(f->provenance_tag, sizeof f->provenance_tag, "%s", "v1.2.3");
+    snprintf(f->provenance_commit, sizeof f->provenance_commit, "%s",
+             "0123456789abcdef0123456789abcdef01234567");
     snprintf(f->verify_sha, sizeof f->verify_sha,
              "%s",
              "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");

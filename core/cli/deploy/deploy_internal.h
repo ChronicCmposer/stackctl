@@ -42,10 +42,12 @@ typedef struct deploy_ops {
      */
     int (*preflight_publish)(void *ud, const char *repo_root,
                              const char *targets);
-    /* Provenance: fills `tag` on success; returns 0, CLI_EXIT_USAGE (ambiguous)
-     * or CLI_EXIT_VERIFY (missing/remote/annotated/dirty). */
+    /* Provenance: fills `tag` and the validated HEAD `commit` on success;
+     * returns 0, CLI_EXIT_USAGE (ambiguous) or CLI_EXIT_VERIFY
+     * (missing/remote/annotated/dirty/bad commit). */
     int (*git_provenance)(void *ud, const char *repo_root, int allow_dirty,
-                          char *tag, size_t cap);
+                          char *tag, size_t tag_cap, char *commit,
+                          size_t commit_cap);
     /* Freshness: returns 0 or CLI_EXIT_FRESHNESS. */
     int (*freshness)(void *ud, const char *repo_root, const char *targets);
     /* Account-derived artifact bucket name. */
@@ -135,6 +137,7 @@ typedef struct deploy_env {
     FILE *err;
 
     char tag[128];          /* resolved release tag */
+    char commit[65];        /* validated HEAD commit (40-64 lowercase hex) */
     char previous_tag[128]; /* tag recorded immediately before this one */
     char manifest_sha[65];  /* verified/published manifest sha256 */
     int executed;           /* stack update executed */
@@ -267,7 +270,12 @@ int deploy_prod_aws_init_for_test(const char *profile, aws_ctx **out);
 /* Test-only: the production git-provenance seam, so tests drive the real
  * tag scan and ambiguity diagnostic rather than an injected stub. */
 int deploy_prod_provenance_for_test(const char *repo_root, int allow_dirty,
-                                    char *tag, size_t cap);
+                                    char *tag, size_t tag_cap, char *commit,
+                                    size_t commit_cap);
+
+/* Test-only: the release-tag validator used by the provenance, rollback and
+ * freshness paths. Exposed so the exact `vX.Y.Z` contract is tested directly. */
+int deploy_tag_is_semver_for_test(const char *tag);
 
 /* Test-only: parse a manifest and cheap-verify its members. A `manifest` with
  * no member lines returns CLI_EXIT_VERIFY before any S3 call, so tests pass
@@ -279,23 +287,26 @@ int deploy_cheap_verify_manifest_for_test(const char *bucket, const char *tag,
  * command construction (cquery set expression + build target list) against a
  * fake `bazel` on disk rather than an injected stub. */
 int deploy_prod_freshness_for_test(const char *repo_root, const char *bazel,
-                                   const char *targets);
+                                   const char *targets, const char *tag,
+                                   const char *commit);
 
 /* Test-only: the production publish cquery seam, capturing the output paths of
  * the real `bazel cquery --output=files` invocation. */
 int deploy_prod_cquery_files_for_test(const char *repo_root, const char *bazel,
-                                      const char *targets, char **paths_out);
+                                      const char *targets, const char *tag,
+                                      const char *commit, char **paths_out);
 
 /* Test-only: run the production publish preflight and then take its cached
  * artifact list through the publish reuse path, proving cquery runs once. */
 int deploy_prod_publish_paths_after_preflight_for_test(
     const char *repo_root, const char *bazel, const char *targets,
-    char **paths_out);
+    const char *tag, const char *commit, char **paths_out);
 
 /* Test-only: the production publish preflight, driving the real cquery. */
 int deploy_prod_preflight_publish_for_test(const char *repo_root,
                                            const char *bazel,
-                                           const char *targets, FILE *err);
+                                           const char *targets, const char *tag,
+                                           const char *commit, FILE *err);
 
 /* Test-only: drive the production publish path (partial-prefix wipe, sidecar +
  * object PUTs, manifest PUT) with an injected S3 client and diagnostics

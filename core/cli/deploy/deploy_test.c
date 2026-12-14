@@ -23,6 +23,9 @@
 
 static int failures;
 
+#define TEST_TAG "v1.2.3"
+#define TEST_COMMIT "0123456789abcdef0123456789abcdef01234567"
+
 #define CHECK(cond, label)                                                     \
     do {                                                                       \
         if (!(cond)) {                                                         \
@@ -66,6 +69,7 @@ typedef struct fake {
     int preflight_local_calls;
     int preflight_publish_calls;
     char provenance_tag[64];
+    char provenance_commit[65];
     int freshness_rc;
     int bucket_rc;
     int ami_resolve_rc;
@@ -237,7 +241,8 @@ static int fake_preflight_publish(void *ud, const char *repo_root,
 }
 
 static int fake_provenance(void *ud, const char *repo_root, int allow_dirty,
-                           char *tag, size_t cap) {
+                           char *tag, size_t tag_cap, char *commit,
+                           size_t commit_cap) {
     fake *f = ud;
 
     (void)repo_root;
@@ -246,7 +251,8 @@ static int fake_provenance(void *ud, const char *repo_root, int allow_dirty,
     if (f->provenance_rc != 0) {
         return f->provenance_rc;
     }
-    snprintf(tag, cap, "%s", f->provenance_tag);
+    snprintf(tag, tag_cap, "%s", f->provenance_tag);
+    snprintf(commit, commit_cap, "%s", f->provenance_commit);
     return 0;
 }
 
@@ -808,6 +814,17 @@ static void append_text(const char *path, const char *text) {
     }
     fputs(text, file);
     fclose(file);
+}
+
+static int count_substr(const char *text, const char *needle) {
+    int count = 0;
+    size_t len = strlen(needle);
+
+    while (text != NULL && (text = strstr(text, needle)) != NULL) {
+        count++;
+        text += len;
+    }
+    return count;
 }
 
 static char *read_text_file(const char *path) {
@@ -1399,8 +1416,8 @@ static void test_prod_publish_preflight_rejects_empty_set(void) {
     err = tmpfile();
     CHECK(err != NULL, "empty preflight stderr opens");
     if (err != NULL) {
-        rc = deploy_prod_preflight_publish_for_test(repo_root, bazel_path,
-                                                    "//:tar", err);
+        rc = deploy_prod_preflight_publish_for_test(
+            repo_root, bazel_path, "//:tar", TEST_TAG, TEST_COMMIT, err);
         CHECK(rc == CLI_EXIT_FRESHNESS,
               "an empty artifact set is rejected as stale/freshness");
         CHECK(stream_contains(err, "no release artifacts"),
@@ -2515,6 +2532,7 @@ static void test_prod_provenance_ambiguous_names_tags(void) {
     char git_path[PATH_MAX];
     char *saved_path;
     char tag[128] = {0};
+    char commit[65] = {0};
     FILE *captured;
     int saved_stderr;
     int rc = CLI_EXIT_VERIFY;
@@ -2549,7 +2567,8 @@ static void test_prod_provenance_ambiguous_names_tags(void) {
     CHECK(saved_stderr >= 0, "stderr saved");
     if (captured != NULL && saved_stderr >= 0) {
         CHECK(dup2(fileno(captured), STDERR_FILENO) >= 0, "stderr redirected");
-        rc = deploy_prod_provenance_for_test(dir, 0, tag, sizeof(tag));
+        rc = deploy_prod_provenance_for_test(dir, 0, tag, sizeof(tag), commit,
+                                             sizeof(commit));
         fflush(stderr);
         CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0, "stderr restored");
         close(saved_stderr);
@@ -2567,6 +2586,71 @@ static void test_prod_provenance_ambiguous_names_tags(void) {
             fclose(captured);
         }
     }
+    if (saved_path != NULL) {
+        CHECK(setenv("PATH", saved_path, 1) == 0, "PATH restored");
+    } else {
+        unsetenv("PATH");
+    }
+    (void)unlink(git_path);
+    (void)rmdir(dir);
+}
+
+/* A single annotated, pushed release tag yields both the tag and the validated
+ * HEAD commit, so the freshness gate no longer depends on operator exports. */
+static void test_prod_provenance_resolves_tag_and_commit(void) {
+    char template[] = "/tmp/stackctl-provenance-ok-XXXXXX";
+    char *dir = mkdtemp(template);
+    char git_path[PATH_MAX];
+    char *saved_path;
+    char tag[128] = {0};
+    char commit[65] = {0};
+    FILE *script;
+    int rc;
+
+    CHECK(dir != NULL, "provenance success fixture dir");
+    if (dir == NULL) {
+        return;
+    }
+    snprintf(git_path, sizeof(git_path), "%s/git", dir);
+    script = fopen(git_path, "w");
+    CHECK(script != NULL, "provenance success fake git opens");
+    if (script == NULL) {
+        (void)rmdir(dir);
+        return;
+    }
+    fprintf(script,
+            "#!/bin/sh\n"
+            "shift 2\n"
+            "case \"$1\" in\n"
+            "  tag) printf 'v1.2.3\\n' ;;\n"
+            "  cat-file) printf 'tag\\n' ;;\n"
+            "  status) : ;;\n"
+            "  rev-parse) printf '%%s\\n' '%s' ;;\n"
+            "  ls-remote)\n"
+            "    printf '%%s\\trefs/tags/v1.2.3\\n' '%s'\n"
+            "    printf '%%s\\trefs/tags/v1.2.3^{}\\n' '%s' ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n",
+            TEST_COMMIT, TEST_COMMIT, TEST_COMMIT);
+    CHECK(fclose(script) == 0, "provenance success fake git closes");
+    CHECK(chmod(git_path, 0755) == 0, "provenance success fake git executable");
+    saved_path = getenv("PATH");
+    {
+        char path[PATH_MAX * 2];
+
+        snprintf(path, sizeof(path), "%s:%s", dir,
+                 saved_path != NULL ? saved_path : "");
+        CHECK(setenv("PATH", path, 1) == 0, "PATH points at fake git");
+    }
+
+    rc = deploy_prod_provenance_for_test(dir, 0, tag, sizeof(tag), commit,
+                                         sizeof(commit));
+    CHECK(rc == 0, "single annotated pushed tag passes provenance");
+    CHECK(strcmp(tag, TEST_TAG) == 0, "provenance returns the release tag");
+    CHECK(strcmp(commit, TEST_COMMIT) == 0,
+          "provenance returns the validated HEAD commit");
+    CHECK(strlen(commit) == 40, "returned commit is 40 hex characters");
+
     if (saved_path != NULL) {
         CHECK(setenv("PATH", saved_path, 1) == 0, "PATH restored");
     } else {
@@ -2756,7 +2840,8 @@ static void test_prod_freshness_builds_valid_bazel_commands(void) {
           "fake bazel script writes");
 
     rc = deploy_prod_freshness_for_test(repo_root, bazel_path,
-                                        "//:a,//:b,//:c");
+                                        "//:a,//:b,//:c", TEST_TAG,
+                                        TEST_COMMIT);
     CHECK(rc == 0, "production freshness accepts multiple targets");
     captured = read_text_file(capture_path);
     CHECK(captured != NULL, "captured bazel argv reads");
@@ -2771,11 +2856,108 @@ static void test_prod_freshness_builds_valid_bazel_commands(void) {
                   strstr(captured, "ARG://:b\n") != NULL &&
                   strstr(captured, "ARG://:c\n") != NULL,
               "build receives space-separated targets");
+        CHECK(count_substr(captured,
+                           "ARG:--action_env=GIT_TAG=" TEST_TAG "\n") == 2,
+              "both cquery and build receive the resolved GIT_TAG");
+        CHECK(count_substr(captured,
+                           "ARG:--action_env=GIT_COMMIT=" TEST_COMMIT "\n") ==
+                  2,
+              "both cquery and build receive the resolved GIT_COMMIT");
         CHECK(strchr(captured, ',') == NULL, "no comma reaches bazel");
         free(captured);
     }
 
     (void)unlink(capture_path);
+    (void)unlink(bazel_path);
+    (void)rmdir(repo_root);
+    (void)rmdir(dir);
+}
+
+/* The tag validator is the consumer's exact `^vX.Y.Z$` contract: three
+ * non-empty digit runs separated by single dots, nothing else. */
+static void test_tag_is_semver_contract(void) {
+    CHECK(deploy_tag_is_semver_for_test("v1.2.3"),
+          "v1.2.3 is a release tag");
+    CHECK(deploy_tag_is_semver_for_test("v10.20.30"),
+          "multi-digit release tag is accepted");
+    CHECK(!deploy_tag_is_semver_for_test("v1.2"),
+          "v1.2 is rejected");
+    CHECK(!deploy_tag_is_semver_for_test("v1.2.3.4"),
+          "v1.2.3.4 is rejected");
+    CHECK(!deploy_tag_is_semver_for_test("v1.2.3-rc1"),
+          "a prerelease suffix is rejected");
+    CHECK(!deploy_tag_is_semver_for_test("v.."),
+          "empty numeric components are rejected");
+    CHECK(!deploy_tag_is_semver_for_test("v1..2"),
+          "a missing patch component is rejected");
+    CHECK(!deploy_tag_is_semver_for_test("1.2.3"),
+          "the v prefix is required");
+}
+
+/* A stamped build run by the consumer only accepts the exact tag/commit pair;
+ * the freshness gate must supply both or fail before bazel starts. */
+static void test_prod_freshness_requires_provenance_env(void) {
+    char template[] = "/tmp/stackctl-freshness-env-XXXXXX";
+    char *dir = mkdtemp(template);
+    char bazel_path[PATH_MAX];
+    char repo_root[PATH_MAX];
+    char marker_path[PATH_MAX];
+    FILE *script;
+    int rc;
+
+    CHECK(dir != NULL, "freshness env fixture dir");
+    if (dir == NULL) {
+        return;
+    }
+    snprintf(bazel_path, sizeof(bazel_path), "%s/bazel", dir);
+    snprintf(repo_root, sizeof(repo_root), "%s/repo", dir);
+    snprintf(marker_path, sizeof(marker_path), "%s/ran", dir);
+    CHECK(mkdir(repo_root, 0700) == 0, "freshness env repo root created");
+
+    script = fopen(bazel_path, "w");
+    CHECK(script != NULL, "strict fake bazel opens");
+    if (script == NULL) {
+        (void)rmdir(repo_root);
+        (void)rmdir(dir);
+        return;
+    }
+    fprintf(script,
+            "#!/bin/sh\n"
+            ": > '%s'\n"
+            "have_tag=0\n"
+            "have_commit=0\n"
+            "for arg in \"$@\"; do\n"
+            "  case \"$arg\" in\n"
+            "    --action_env=GIT_TAG=*) have_tag=1 ;;\n"
+            "    --action_env=GIT_COMMIT=*) have_commit=1 ;;\n"
+            "  esac\n"
+            "done\n"
+            "[ \"$have_tag\" -eq 1 ] && [ \"$have_commit\" -eq 1 ] || exit 1\n"
+            "exit 0\n",
+            marker_path);
+    CHECK(fclose(script) == 0, "strict fake bazel closes");
+    CHECK(chmod(bazel_path, 0755) == 0, "strict fake bazel executable");
+
+    rc = deploy_prod_freshness_for_test(repo_root, bazel_path, "//:a", TEST_TAG,
+                                        TEST_COMMIT);
+    CHECK(rc == 0, "stamped freshness call passes both action-env flags");
+    CHECK(access(marker_path, F_OK) == 0, "bazel ran for valid provenance");
+    (void)unlink(marker_path);
+
+    rc = deploy_prod_freshness_for_test(repo_root, bazel_path, "//:a", "v1.2",
+                                        TEST_COMMIT);
+    CHECK(rc == CLI_EXIT_FRESHNESS,
+          "an invalid tag fails freshness before bazel runs");
+    CHECK(access(marker_path, F_OK) != 0,
+          "bazel did not run for an invalid tag");
+
+    rc = deploy_prod_freshness_for_test(repo_root, bazel_path, "//:a", TEST_TAG,
+                                        "NOT-A-COMMIT");
+    CHECK(rc == CLI_EXIT_FRESHNESS,
+          "an invalid commit fails freshness before bazel runs");
+    CHECK(access(marker_path, F_OK) != 0,
+          "bazel did not run for an invalid commit");
+
     (void)unlink(bazel_path);
     (void)rmdir(repo_root);
     (void)rmdir(dir);
@@ -2803,7 +2985,7 @@ static void test_prod_publish_cquery_uses_set_expr(void) {
           "publish fake bazel script writes");
 
     rc = deploy_prod_cquery_files_for_test(repo_root, bazel_path, "//:a,//:b",
-                                           &paths);
+                                           TEST_TAG, TEST_COMMIT, &paths);
     CHECK(rc == 0, "production publish cquery succeeds");
     CHECK(paths != NULL && strstr(paths, "/tmp/fake-artifact") != NULL,
           "publish cquery returns the artifact paths");
@@ -2817,6 +2999,12 @@ static void test_prod_publish_cquery_uses_set_expr(void) {
               "publish requests output=files");
         CHECK(strstr(captured, "ARG:set(//:a //:b)\n") != NULL,
               "publish cquery receives one set() expression");
+        CHECK(strstr(captured, "ARG:--action_env=GIT_TAG=" TEST_TAG "\n") !=
+                  NULL,
+              "publish cquery receives the resolved GIT_TAG");
+        CHECK(strstr(captured, "ARG:--action_env=GIT_COMMIT=" TEST_COMMIT
+                               "\n") != NULL,
+              "publish cquery receives the resolved GIT_COMMIT");
         CHECK(strchr(captured, ',') == NULL, "no comma reaches publish bazel");
         free(captured);
     }
@@ -2854,7 +3042,7 @@ static void test_prod_preflight_artifacts_reused_for_publish(void) {
           "publish reuse fake bazel writes");
 
     rc = deploy_prod_publish_paths_after_preflight_for_test(
-        repo_root, bazel_path, "//:tar", &paths);
+        repo_root, bazel_path, "//:tar", TEST_TAG, TEST_COMMIT, &paths);
     CHECK(rc == 0, "publish takes the preflight artifact list");
     CHECK(paths != NULL && strstr(paths, artifact_path) != NULL,
           "reused artifact list is the validated preflight set");
@@ -2930,7 +3118,7 @@ static void test_prod_cquery_resolves_paths_against_repo_root(void) {
           "cquery resolve fake bazel script writes");
 
     rc = deploy_prod_cquery_files_for_test(repo_root, bazel_path, "//:tar",
-                                           &paths);
+                                           TEST_TAG, TEST_COMMIT, &paths);
     CHECK(rc == 0, "cquery enumeration succeeds");
     snprintf(expected, sizeof(expected), "%s/%s\n%s\n", repo_root, relative,
              abs_artifact);
@@ -3222,6 +3410,8 @@ static void test_existing_deploy_rejects_empty_artifact_set(void) {
 int main(void) {
     test_prod_aws_init_installs_abort_hook();
     test_prod_freshness_builds_valid_bazel_commands();
+    test_tag_is_semver_contract();
+    test_prod_freshness_requires_provenance_env();
     test_prod_publish_cquery_uses_set_expr();
     test_prod_preflight_artifacts_reused_for_publish();
     test_prod_cquery_resolves_paths_against_repo_root();
@@ -3233,6 +3423,7 @@ int main(void) {
     test_ambiguous_tag_error_names_tags();
     test_ambiguous_tag_error_marks_truncation();
     test_prod_provenance_ambiguous_names_tags();
+    test_prod_provenance_resolves_tag_and_commit();
     test_rollback_missing_lists_available_releases();
     test_collect_release_tags_needs_manifest();
     test_wait_stack_signal_diagnostic();

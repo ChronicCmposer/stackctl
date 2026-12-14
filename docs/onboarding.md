@@ -325,7 +325,11 @@ The pipeline is:
 
 1. provenance gate (annotated tag on `HEAD` and on `origin` at the same commit;
    `--allow-dirty` relaxes the dirty tree, not the remote tag);
-2. freshness gate (exit 6 when the built artifact is stale or unbuilt);
+2. freshness gate (exit 6 when the built artifact is stale or unbuilt). stackctl
+   resolves the tag/commit itself and passes them to Bazel as
+   `--action_env=GIT_TAG=<tag> --action_env=GIT_COMMIT=<commit>` for both the
+   cquery enumeration and `build --check_up_to_date`; the stamped build must use
+   the same values, and publish enumeration sees that same stamped configuration;
 3. identity guard: the caller ARN must end in `:user/<project>`; an
    `assumed-role` ARN is rejected with exit 3 before any mutation;
 4. publish `releases/<tag>/` with `.sha256` sidecars uploaded before objects and

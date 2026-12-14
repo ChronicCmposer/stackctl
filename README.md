@@ -332,8 +332,12 @@ deploy [--tag <vX.Y.Z>] [--allow-dirty] [--skip-build]
 1. **Provenance gate.** `HEAD` must carry an annotated `vX.Y.Z` tag that also exists on
    `origin` at the same commit. A dirty tree is rejected unless `--allow-dirty`; this does not
    bypass the remote-tag check. Multiple release tags on `HEAD` exit 1.
-2. **Freshness gate.** Bazel locates the built artifacts and errors without compiling if they
-   are stale (exit 6). `--skip-build` skips only this gate.
+2. **Freshness gate.** stackctl stamps the resolved release tag and commit into Bazel
+   (`--action_env=GIT_TAG=<tag> --action_env=GIT_COMMIT=<commit>`) for both the cquery
+   enumeration and `build --check_up_to_date`, and errors without compiling if the artifacts
+   are stale (exit 6). Builds must use the same tag/commit values to be considered fresh, and
+   publish enumeration uses the same stamped configuration. `--skip-build` skips only this
+   gate.
 3. **Identity guard.** The caller ARN must end in `:user/<project>`; an `assumed-role` ARN is
    rejected with exit 3 before any mutation. The guard runs under `--dry-run` too.
 4. **Publish.** Build a manifest, upload `.sha256` sidecars before objects and the manifest
