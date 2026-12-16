@@ -99,7 +99,7 @@ static void test_table(void) {
     static const char *const expected[] = {
         "provision", "deploy", "refresh-ami", "launch",
         "terminate", "status", "start",       "stop",
-        "logs",
+        "logs",      "reset-ddns",
     };
     size_t count = 0;
     const cli_command *table = cli_dispatch_table(&count);
@@ -221,10 +221,10 @@ static void test_help(void) {
     CHECK(strstr(text, "Usage:") != NULL);
     CHECK(strstr(text, "Global flags:") != NULL);
     CHECK(strstr(text, "Commands:") != NULL);
-    for (size_t i = 0; i < 8; i++) {
+    for (size_t i = 0; i < 9; i++) {
         const char *const names[] = {"provision", "deploy", "refresh-ami",
                                      "launch", "terminate", "status",
-                                     "start", "stop"};
+                                     "start", "stop", "reset-ddns"};
         CHECK(strstr(text, names[i]) != NULL);
     }
     /* A NULL stream is ignored, not a crash. */
@@ -530,6 +530,26 @@ static void test_run_command_help_options(void) {
     CHECK(strstr(out, "--arch") != NULL);
 }
 
+static void test_reset_ddns_help_and_dry_run(void) {
+    char *help_argv[] = {"stackctl", "--help", "reset-ddns", NULL};
+    char *dry_argv[] = {"stackctl", "--project", "/nonexistent", "--dry-run",
+                        "reset-ddns", NULL};
+    struct run_call help_call = {3, help_argv};
+    struct run_call dry_call = {5, dry_argv};
+    char out[4096];
+    char err[2048];
+    int rc;
+
+    rc = capture_fd(STDOUT_FILENO, call_run, &help_call, out, sizeof(out));
+    CHECK(rc == CLI_EXIT_OK);
+    CHECK(strstr(out, "reset-ddns [--ip <ipv4>]") != NULL);
+    CHECK(strstr(out, "--ip") != NULL);
+
+    rc = capture_fd(STDERR_FILENO, call_run, &dry_call, err, sizeof(err));
+    CHECK(rc == CLI_EXIT_USAGE);
+    CHECK(strstr(err, "--dry-run is not supported by 'reset-ddns'") != NULL);
+}
+
 static void test_run_version(void) {
     char path[] = "/tmp/stackctl-version-run-XXXXXX";
     char *argv[] = {"stackctl", "--version", NULL};
@@ -615,6 +635,7 @@ int main(void) {
     test_run_help();
     test_run_command_help();
     test_run_command_help_options();
+    test_reset_ddns_help_and_dry_run();
     test_run_version();
 
     if (failures != 0) {

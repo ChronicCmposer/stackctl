@@ -43,12 +43,19 @@ expect_exit 1 "$binary" frobnicate
 expect_exit 1 "$binary" status
 expect_exit 1 "$binary" logs
 
-# `--help` lists every frozen verb, including the logs collector.
+# `--help` lists every frozen verb, including logs and reset-ddns.
 help_output="$("$binary" --help)"
 case "$help_output" in
     *logs*) ;;
     *) fail "--help omits the logs verb" ;;
 esac
+case "$help_output" in
+    *reset-ddns*) ;;
+    *) fail "--help omits the reset-ddns verb" ;;
+esac
+
+# reset-ddns rejects --dry-run as a usage error (usage check, before config).
+expect_exit 1 "$binary" --project "$(mktemp -d)" reset-ddns --dry-run
 
 # A missing config directory is a usage error.
 expect_exit 1 "$binary" --project "$(mktemp -d)/absent" status

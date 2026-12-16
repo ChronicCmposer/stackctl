@@ -19,10 +19,9 @@ cc_library(
     linkstatic = True,
     visibility = ["//visibility:public"],
     deps = [
-        "//core/aws",
+        "//third_party/libaws",
         "//core/cli/common:cli",
         "//core/config",
-        "//core/ssm",
         "//core/state",
         "@yyjson",
     ],

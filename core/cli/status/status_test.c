@@ -35,7 +35,7 @@ static int failures;
 
 static int stack_present;
 static int stack_status_aws_error;
-static ec2_instance fixtures[8];
+static libaws_ec2_instance fixtures[8];
 static size_t fixture_count;
 static int describe_fail;
 static char dns_ip[64];
@@ -49,8 +49,8 @@ static char extra_release[64];
 static char identity_arn[256];
 static char output_buffer[16384];
 
-static int fake_describe_stacks(cfn_client *client, const char *region,
-                                const char *name, cfn_stack_list *out) {
+static int fake_describe_stacks(libaws_cfn_client *client, const char *region,
+                                const char *name, libaws_cfn_stack_list *out) {
     (void)client;
     (void)region;
     (void)name;
@@ -61,17 +61,17 @@ static int fake_describe_stacks(cfn_client *client, const char *region,
         return ENOENT;
     }
     memset(out, 0, sizeof *out);
-    out->items = calloc(1, sizeof(cfn_stack));
+    out->items = calloc(1, sizeof(libaws_cfn_stack));
     if (out->items == NULL) {
         return ENOMEM;
     }
     out->count = 1;
     snprintf(out->items[0].stack_name, sizeof out->items[0].stack_name, "%s",
              "demo-infra");
-    out->items[0].status = CFN_STACK_STATUS_CREATE_COMPLETE;
-    out->items[0].tags = calloc(2, sizeof(cfn_tag));
-    out->items[0].parameters = calloc(4, sizeof(cfn_parameter));
-    out->items[0].outputs = calloc(1, sizeof(cfn_output));
+    out->items[0].status = LIBAWS_CFN_STACK_STATUS_CREATE_COMPLETE;
+    out->items[0].tags = calloc(2, sizeof(libaws_cfn_tag));
+    out->items[0].parameters = calloc(4, sizeof(libaws_cfn_parameter));
+    out->items[0].outputs = calloc(1, sizeof(libaws_cfn_output));
     if (out->items[0].tags == NULL || out->items[0].parameters == NULL ||
         out->items[0].outputs == NULL) {
         return ENOMEM;
@@ -115,31 +115,31 @@ static int fake_describe_stacks(cfn_client *client, const char *region,
     return 0;
 }
 
-static int fake_describe_instances(ec2_client *client, const ec2_filter *filters,
-                                   size_t filter_count, ec2_instance_list *out) {
+static int fake_describe_instances(libaws_ec2_client *client, const libaws_ec2_filter *filters,
+                                   size_t filter_count, libaws_ec2_instance_list *out) {
     (void)client;
     (void)filters;
     (void)filter_count;
     if (describe_fail) {
-        return EC2_ERR_AWS_API;
+        return LIBAWS_EC2_ERR_AWS_API;
     }
     out->count = fixture_count;
     out->items = NULL;
     if (fixture_count > 0) {
-        out->items = calloc(fixture_count, sizeof(ec2_instance));
+        out->items = calloc(fixture_count, sizeof(libaws_ec2_instance));
         if (out->items == NULL) {
             return ENOMEM;
         }
-        memcpy(out->items, fixtures, fixture_count * sizeof(ec2_instance));
+        memcpy(out->items, fixtures, fixture_count * sizeof(libaws_ec2_instance));
     }
     return 0;
 }
 
-static int fake_describe_images(ec2_client *client, const char *const *ids,
-                                size_t count, ec2_image_list *out) {
+static int fake_describe_images(libaws_ec2_client *client, const char *const *ids,
+                                size_t count, libaws_ec2_image_list *out) {
     (void)client;
     memset(out, 0, sizeof *out);
-    out->items = calloc(1, sizeof(ec2_image));
+    out->items = calloc(1, sizeof(libaws_ec2_image));
     if (out->items == NULL) {
         return ENOMEM;
     }
@@ -149,8 +149,8 @@ static int fake_describe_images(ec2_client *client, const char *const *ids,
     return 0;
 }
 
-static int fake_ssm(ssm_client *client, const char *name, int decrypt,
-                    ssm_parameter *out) {
+static int fake_ssm(libaws_ssm_client *client, const char *name, int decrypt,
+                    libaws_ssm_parameter *out) {
     (void)client;
     (void)decrypt;
     if (ssm_missing) {
@@ -197,7 +197,7 @@ static int fake_ip_echo(const char *url, char *ip) {
     return 0;
 }
 
-static int fake_s3_head(s3_client *client, const char *bucket, const char *key,
+static int fake_s3_head(libaws_s3_client *client, const char *bucket, const char *key,
                         unsigned long long *size, char *etag) {
     (void)client;
     (void)bucket;
@@ -212,7 +212,7 @@ static int fake_s3_head(s3_client *client, const char *bucket, const char *key,
     return 0;
 }
 
-static int fake_s3_get(s3_client *client, const char *bucket, const char *key,
+static int fake_s3_get(libaws_s3_client *client, const char *bucket, const char *key,
                        char **data_out, size_t *len_out) {
     (void)client;
     (void)bucket;
@@ -228,8 +228,8 @@ static int fake_s3_get(s3_client *client, const char *bucket, const char *key,
     return 0;
 }
 
-static int fake_s3_list(s3_client *client, const char *bucket, const char *prefix,
-                        s3_object_list *out) {
+static int fake_s3_list(libaws_s3_client *client, const char *bucket, const char *prefix,
+                        libaws_s3_object_list *out) {
     (void)client;
     (void)bucket;
     (void)prefix;
@@ -237,7 +237,7 @@ static int fake_s3_list(s3_client *client, const char *bucket, const char *prefi
     if (extra_release[0] != '\0') {
         char key[256];
 
-        out->items = calloc(1, sizeof(s3_object_info));
+        out->items = calloc(1, sizeof(libaws_s3_object_info));
         if (out->items == NULL) {
             return ENOMEM;
         }
@@ -250,7 +250,7 @@ static int fake_s3_list(s3_client *client, const char *bucket, const char *prefi
     if (!list_garbage) {
         return 0;
     }
-    out->items = calloc(2, sizeof(s3_object_info));
+    out->items = calloc(2, sizeof(libaws_s3_object_info));
     if (out->items == NULL) {
         return ENOMEM;
     }
@@ -260,7 +260,7 @@ static int fake_s3_list(s3_client *client, const char *bucket, const char *prefi
     return 0;
 }
 
-static int fake_identity(aws_ctx *ctx, char **account, char **arn,
+static int fake_identity(libaws_ctx *ctx, char **account, char **arn,
                          char **user_id) {
     (void)ctx;
     (void)account;
@@ -275,11 +275,11 @@ static int fake_identity(aws_ctx *ctx, char **account, char **arn,
 
 static char path_dir[256];
 static char identity_path[256];
-static ec2_instance *fixture_at(size_t i) { return &fixtures[i]; }
+static libaws_ec2_instance *fixture_at(size_t i) { return &fixtures[i]; }
 
 static void add_instance(const char *id, const char *state, const char *ip,
                          const char *ami, const char *nonce) {
-    ec2_instance *item = fixture_at(fixture_count++);
+    libaws_ec2_instance *item = fixture_at(fixture_count++);
 
     memset(item, 0, sizeof *item);
     snprintf(item->instance_id, sizeof item->instance_id, "%s", id);
@@ -420,17 +420,17 @@ static void make_runtime(instance_runtime *rt, instance_services *svc,
     snprintf(cfg.ip_echo_url, sizeof cfg.ip_echo_url, "%s", "https://echo");
 
     memset(svc, 0, sizeof *svc);
-    svc->cfn_describe_stacks = fake_describe_stacks;
-    svc->ec2_describe_instances = fake_describe_instances;
-    svc->ec2_describe_images = fake_describe_images;
-    svc->ssm_get_parameter = fake_ssm;
+    svc->libaws_cfn_describe_stacks = fake_describe_stacks;
+    svc->libaws_ec2_describe_instances = fake_describe_instances;
+    svc->libaws_ec2_describe_images = fake_describe_images;
+    svc->libaws_ssm_get_parameter = fake_ssm;
     svc->dns_a_record = fake_dns;
     svc->dns_record_exists = fake_dns_exists;
     svc->ddns_ip_echo = fake_ip_echo;
-    svc->s3_head_object = fake_s3_head;
-    svc->s3_get_object = fake_s3_get;
+    svc->libaws_s3_head_object = fake_s3_head;
+    svc->libaws_s3_get_object = fake_s3_get;
     svc->s3_list_objects = fake_s3_list;
-    svc->iam_get_caller_identity = fake_identity;
+    svc->libaws_iam_get_caller_identity = fake_identity;
 
     instance_runtime_init(rt, &cfg, NULL, svc, json, 0, 0);
     rt->out = tmpfile();

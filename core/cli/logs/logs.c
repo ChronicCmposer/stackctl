@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "core/cfn/cfn.h"
+#include "libaws/cfn.h"
 #include "core/logs/logs.h"
 #include "core/state/state.h"
 #include "yyjson.h"
@@ -30,29 +30,29 @@ const size_t logs_option_count =
 /* Copy the infra stack's ArtifactBucketName into `out`; empty when unresolved. */
 static void resolve_artifact_bucket(instance_runtime *rt, char *out,
                                     size_t cap) {
-    cfn_stack_list stacks = {0};
+    libaws_cfn_stack_list stacks = {0};
     char stack_name[INST_PROJECT_MAX + 16];
     int rc;
 
     out[0] = '\0';
-    if (rt->svc.cfn_describe_stacks == NULL) {
+    if (rt->svc.libaws_cfn_describe_stacks == NULL) {
         return;
     }
     if (snprintf(stack_name, sizeof stack_name, "%s-infra", rt->cfg.project) >=
         (int)sizeof stack_name) {
         return;
     }
-    rc = rt->svc.cfn_describe_stacks(rt->svc.cfn, rt->cfg.region, stack_name,
+    rc = rt->svc.libaws_cfn_describe_stacks(rt->svc.cfn, rt->cfg.region, stack_name,
                                      &stacks);
     if (rc == 0 && stacks.count > 0) {
         const char *bucket =
-            cfn_stack_output(&stacks.items[0], "ArtifactBucketName");
+            libaws_cfn_stack_output(&stacks.items[0], "ArtifactBucketName");
 
         if (bucket != NULL && bucket[0] != '\0') {
             snprintf(out, cap, "%s", bucket);
         }
     }
-    cfn_stack_list_free(&stacks);
+    libaws_cfn_stack_list_free(&stacks);
 }
 
 /* Emit the single --json object; returns 0 or an errno-style code. */
@@ -138,10 +138,10 @@ static int finish(instance_runtime *rt, const char *instance_id,
 }
 
 int logs_execute(instance_runtime *rt, const logs_options *opts) {
-    ec2_instance_list list;
-    const ec2_instance *target;
+    libaws_ec2_instance_list list;
+    const libaws_ec2_instance *target;
     const char *project_values[1];
-    ec2_filter filter;
+    libaws_ec2_filter filter;
     char public_ip[64];
     char bucket[INST_BUCKETS_MAX];
     logs_request req;
@@ -158,31 +158,31 @@ int logs_execute(instance_runtime *rt, const logs_options *opts) {
     if (rc != CLI_EXIT_OK) {
         return rc;
     }
-    if (rt->svc.ec2_describe_instances == NULL) {
+    if (rt->svc.libaws_ec2_describe_instances == NULL) {
         return instance_fail(rt, CLI_EXIT_USAGE, "EC2 services unavailable");
     }
 
     instance_err(rt, "stackctl: resolving project instances\n");
     project_values[0] = rt->cfg.project;
-    filter = (ec2_filter){"tag:Project", project_values, 1};
+    filter = (libaws_ec2_filter){"tag:Project", project_values, 1};
     memset(&list, 0, sizeof list);
-    rc = rt->svc.ec2_describe_instances(rt->svc.ec2, &filter, 1, &list);
+    rc = rt->svc.libaws_ec2_describe_instances(rt->svc.ec2, &filter, 1, &list);
     if (rc != 0) {
         return instance_fail(rt, CLI_EXIT_AWS,
                              "cannot describe project instances");
     }
 
     target = instance_find(&list, opts->instance_id);
-    if (target == NULL || ec2_instance_tag(target, "Project") == NULL ||
-        strcmp(ec2_instance_tag(target, "Project"), rt->cfg.project) != 0) {
-        ec2_instance_list_free(&list);
+    if (target == NULL || libaws_ec2_instance_tag(target, "Project") == NULL ||
+        strcmp(libaws_ec2_instance_tag(target, "Project"), rt->cfg.project) != 0) {
+        libaws_ec2_instance_list_free(&list);
         return instance_fail(
             rt, CLI_EXIT_USAGE,
             "instance %s was not found or is not tagged Project=%s",
             opts->instance_id, rt->cfg.project);
     }
     snprintf(public_ip, sizeof public_ip, "%s", target->public_ip);
-    ec2_instance_list_free(&list);
+    libaws_ec2_instance_list_free(&list);
 
     resolve_artifact_bucket(rt, bucket, sizeof bucket);
     if (bucket[0] == '\0') {

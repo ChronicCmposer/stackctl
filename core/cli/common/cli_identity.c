@@ -9,7 +9,7 @@
 
 #include "cli.h"
 
-#include "iam.h"
+#include "libaws/iam.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +20,7 @@ static int arn_is_assumed_role(const char *arn) {
     return strstr(arn, ":assumed-role/") != NULL;
 }
 
-int cli_assert_operator_identity(struct aws_ctx *aws, const char *project) {
+int cli_assert_operator_identity(struct libaws_ctx *aws, const char *project) {
     char *arn = NULL;
     char suffix[300];
     size_t arn_len;
@@ -33,7 +33,7 @@ int cli_assert_operator_identity(struct aws_ctx *aws, const char *project) {
         return CLI_EXIT_USAGE;
     }
 
-    rc = iam_get_caller_identity(aws, NULL, &arn, NULL);
+    rc = libaws_iam_get_caller_identity(aws, NULL, &arn, NULL);
     if (rc != 0) {
         free(arn);
         fprintf(stderr, "stackctl: cannot verify the caller identity\n");

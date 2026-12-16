@@ -58,12 +58,12 @@ static int call_index(const char *name) {
 
 /* --- fake services ------------------------------------------------------- */
 
-static ec2_instance fixtures[8];
+static libaws_ec2_instance fixtures[8];
 static size_t fixture_count;
 static char identity_arn[256];
 static int identity_fail;
 
-static int fake_identity(aws_ctx *ctx, char **account, char **arn,
+static int fake_identity(libaws_ctx *ctx, char **account, char **arn,
                          char **user_id) {
     (void)ctx;
     if (account != NULL) {
@@ -79,8 +79,8 @@ static int fake_identity(aws_ctx *ctx, char **account, char **arn,
     return *arn != NULL ? 0 : ENOMEM;
 }
 
-static int fake_describe(ec2_client *client, const ec2_filter *filters,
-                         size_t filter_count, ec2_instance_list *out) {
+static int fake_describe(libaws_ec2_client *client, const libaws_ec2_filter *filters,
+                         size_t filter_count, libaws_ec2_instance_list *out) {
     (void)client;
     (void)filters;
     (void)filter_count;
@@ -88,11 +88,11 @@ static int fake_describe(ec2_client *client, const ec2_filter *filters,
     out->count = fixture_count;
     out->items = NULL;
     if (fixture_count > 0) {
-        out->items = calloc(fixture_count, sizeof(ec2_instance));
+        out->items = calloc(fixture_count, sizeof(libaws_ec2_instance));
         if (out->items == NULL) {
             return ENOMEM;
         }
-        memcpy(out->items, fixtures, fixture_count * sizeof(ec2_instance));
+        memcpy(out->items, fixtures, fixture_count * sizeof(libaws_ec2_instance));
     }
     return 0;
 }
@@ -101,15 +101,16 @@ static int terminate_fail;
 static char terminated_ids[8][24];
 static size_t terminated_count;
 
-static int fake_terminate(ec2_client *client, const char *const *ids,
-                          size_t id_count, ec2_terminate_result *out) {
+static int fake_terminate(libaws_ec2_client *client, const char *const *ids,
+                          size_t id_count, int dry_run, libaws_ec2_terminate_result *out) {
     (void)client;
+    (void)dry_run;
     log_call("terminate");
     if (terminate_fail) {
-        return EC2_ERR_AWS_API;
+        return LIBAWS_EC2_ERR_AWS_API;
     }
     out->count = id_count;
-    out->items = calloc(id_count, sizeof(ec2_terminate_entry));
+    out->items = calloc(id_count, sizeof(libaws_ec2_terminate_entry));
     if (out->items == NULL) {
         return ENOMEM;
     }
@@ -128,7 +129,7 @@ static int wait_fail;
 static int wait_timeout;
 static int wait_calls;
 
-static int fake_wait_terminated(ec2_client *client, const char *const *ids,
+static int fake_wait_terminated(libaws_ec2_client *client, const char *const *ids,
                                 size_t id_count, int attempts, int interval,
                                 int *timed_out) {
     (void)client;
@@ -139,7 +140,7 @@ static int fake_wait_terminated(ec2_client *client, const char *const *ids,
     log_call("wait_terminated");
     wait_calls++;
     if (wait_fail) {
-        return EC2_ERR_AWS_API;
+        return LIBAWS_EC2_ERR_AWS_API;
     }
     *timed_out = wait_timeout;
     return 0;
@@ -195,11 +196,11 @@ static int fake_ddns(const char *host, const char *domain, const char *password,
 static int ssm_fail;
 static char password_value[64] = "ddns-secret";
 
-static int fake_ssm(ssm_client *client, const char *name, int decrypt,
-                    ssm_parameter *out) {
+static int fake_ssm(libaws_ssm_client *client, const char *name, int decrypt,
+                    libaws_ssm_parameter *out) {
     (void)client;
     (void)decrypt;
-    log_call("ssm_get_parameter");
+    log_call("libaws_ssm_get_parameter");
     if (ssm_fail) {
         return ENOENT;
     }
@@ -229,8 +230,8 @@ static int stack_present;
 static int stack_fail;
 static int bucket_present;
 
-static int fake_describe_stacks(cfn_client *client, const char *region,
-                                const char *name, cfn_stack_list *out) {
+static int fake_describe_stacks(libaws_cfn_client *client, const char *region,
+                                const char *name, libaws_cfn_stack_list *out) {
     (void)client;
     (void)region;
     (void)name;
@@ -242,7 +243,7 @@ static int fake_describe_stacks(cfn_client *client, const char *region,
         return ENOENT;
     }
     memset(out, 0, sizeof *out);
-    out->items = calloc(1, sizeof(cfn_stack));
+    out->items = calloc(1, sizeof(libaws_cfn_stack));
     if (out->items == NULL) {
         return ENOMEM;
     }
@@ -250,9 +251,9 @@ static int fake_describe_stacks(cfn_client *client, const char *region,
     if (!bucket_present) {
         return 0;
     }
-    out->items[0].outputs = calloc(1, sizeof(cfn_output));
+    out->items[0].outputs = calloc(1, sizeof(libaws_cfn_output));
     if (out->items[0].outputs == NULL) {
-        cfn_stack_list_free(out);
+        libaws_cfn_stack_list_free(out);
         return ENOMEM;
     }
     out->items[0].output_count = 1;
@@ -272,7 +273,7 @@ static char collected_buckets[8][64];
 static int collected_deadlines[8];
 
 static int fake_logs_collect(const logs_request *req,
-                             logs_ssh_capture_fn capture, s3_client *s3,
+                             logs_ssh_capture_fn capture, libaws_s3_client *s3,
                              logs_put_fn put, logs_result *out) {
     (void)capture;
     (void)s3;
@@ -348,7 +349,7 @@ static void reset_all(void) {
 }
 
 static void add_instance(const char *id, const char *state, const char *ip) {
-    ec2_instance *item = &fixtures[fixture_count++];
+    libaws_ec2_instance *item = &fixtures[fixture_count++];
 
     memset(item, 0, sizeof *item);
     snprintf(item->instance_id, sizeof item->instance_id, "%s", id);
@@ -369,15 +370,15 @@ static void make_runtime(instance_runtime *rt, instance_services *svc) {
     snprintf(cfg.ddns_domain, sizeof cfg.ddns_domain, "%s", "example.com");
 
     memset(svc, 0, sizeof *svc);
-    svc->ec2_describe_instances = fake_describe;
-    svc->ec2_terminate_instances = fake_terminate;
-    svc->ec2_wait_terminated = fake_wait_terminated;
+    svc->libaws_ec2_describe_instances = fake_describe;
+    svc->libaws_ec2_terminate_instances = fake_terminate;
+    svc->libaws_ec2_wait_terminated = fake_wait_terminated;
     svc->dns_a_record = fake_dns;
     svc->ddns_update = fake_ddns;
-    svc->ssm_get_parameter = fake_ssm;
+    svc->libaws_ssm_get_parameter = fake_ssm;
     svc->kh_forget = fake_kh_forget;
-    svc->iam_get_caller_identity = fake_identity;
-    svc->cfn_describe_stacks = fake_describe_stacks;
+    svc->libaws_iam_get_caller_identity = fake_identity;
+    svc->libaws_cfn_describe_stacks = fake_describe_stacks;
     svc->logs_collect = NULL;
 
     instance_runtime_init(rt, &cfg, NULL, svc, 0, 0, 0);

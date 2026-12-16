@@ -22,7 +22,7 @@ cc_library(
     deps = [
         "//core/cli/common:cli",
         "//core/cli/launch/common:instance_common",
-        "//core/ec2",
+        "//third_party/libaws",
         "//core/knownhosts",
         "//core/ssh",
         "//core/state",

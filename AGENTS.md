@@ -52,14 +52,10 @@ elsewhere in this file.
 ```text
 core/
   config/          .env parsing, validation, repo-root resolution
-  crypto/          SHA-256, HMAC-SHA256, SigV4
   ini/             ~/.aws/credentials upsert
   state/           XDG state dir, project lock, bindings, launch/release/audit records
   ssh/             ssh(1)/scp(1) argv builder and sentinel-aware exec
   knownhosts/      dedicated host-key store
-  aws/             single AWS HTTP seam (curl + SigV4, retries, waiters)
-  cfn/ ec2/ s3/    request builders and response parsers over core/aws
-  ssm/ iam/
   ddns/            Namecheap DDNS update over curl (its own seam)
   dns/             authoritative-nameserver queries via c-ares
   cli/
@@ -70,8 +66,8 @@ core/
   main.c           thin entry point
 deploy/            canonical CFN templates and the structural template checker
 tests/             integration, contract and link-seam tests
-third_party/       BUILD overlays for vendored dependencies
-tools/lint/        hermetic lint drivers and in-repo Markdown/YAML checkers
+third_party/       BUILD overlays for vendored dependencies and the libaws pin/extension
+tools/             hermetic lint drivers, Markdown/YAML checkers and Bazel platforms
 ```
 
 Each module directory owns its own `BUILD.bazel`, defining a `cc_library` named
@@ -91,9 +87,9 @@ the code they build.
   locked store.
 - All stackctl-authored C code uses **C23** (`-std=gnu23`, or `-std=c23` when no
   extensions are needed). Vendored upstream sources keep their own flags.
-- Public symbols are prefixed with the module name (`config_`, `crypto_`, `sigv4_`,
-  `aws_`, `cfn_`, `ec2_`, `s3_`, `ssm_`, `iam_`, `ddns_`, `dns_`, `ini_`,
-  `state_`, `sshc_`, `kh_`, `cli_`).
+- Public symbols are prefixed with the module name (`config_`, `ddns_`, `dns_`,
+  `ini_`, `state_`, `sshc_`, `kh_`, `cli_`; libaws symbols use the `libaws_`
+  prefix).
 - stdout is reserved for CLI output, including the single `--json` document.
   Diagnostics, warnings and prompts go to stderr. Errors never go to stdout.
 - JSON uses yyjson only.
@@ -102,8 +98,9 @@ the code they build.
 
 - `config` is the only module that reads files at startup; downstream modules take
   typed values.
-- `core/aws` is the single AWS-API seam. Only `cfn`, `ec2`, `s3`, `ssm` and `iam`
-  build requests over it.
+- `libaws` (consumed through `//third_party/libaws`) is the single AWS-API
+  seam. CFN, EC2, S3, SSM, IAM and signing live there; stackctl consumes the
+  public `libaws_*` API.
 - The only other network users are `ddns` (its own curl request), `dns` (c-ares),
   and `status`'s single `IP_ECHO_URL` fetch. A link-time test asserts that no other
   translation unit references socket symbols.
@@ -141,7 +138,7 @@ the code they build.
 ## Documentation
 
 - `README.md` is the operator and developer surface: build, configuration, all
-  nine verbs, exit codes, DDNS/SSM setup, SSH behavior and troubleshooting.
+  ten verbs, exit codes, DDNS/SSM setup, SSH behavior and troubleshooting.
 - Keep documentation in sync with the code. Derive commands, flags and config keys
   from the sources and the design specification; never document unverified
   behavior.

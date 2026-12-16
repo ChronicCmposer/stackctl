@@ -19,11 +19,9 @@ cc_library(
     linkstatic = True,
     visibility = ["//visibility:public"],
     deps = [
-        "//core/aws",
-        "//core/cfn",
+        "//third_party/libaws",
         "//core/cli/common:cli",
         "//core/config",
-        "//core/iam",
         "//core/ini",
         "//core/state",
         "//deploy/check:template_check_lib",

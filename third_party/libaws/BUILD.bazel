@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "libaws-module-extension.bzl",
+    "pin.json",
+])
+
+alias(
+    name = "libaws",
+    actual = "@libaws//:libaws_c",
+)

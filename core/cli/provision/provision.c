@@ -12,6 +12,7 @@
  */
 
 #include "provision_internal.h"
+#include "stackctl_aws.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -22,10 +23,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "aws.h"
+#include "libaws/aws.h"
 #include "core/config/envfile.h"
 #include "core/ini/ini.h"
-#include "iam.h"
+#include "libaws/iam.h"
 #include "template_check.h"
 #include "yyjson.h"
 
@@ -45,142 +46,142 @@ void provision_set_ops_for_test(const provision_ops *ops, void *ud) {
 /* Production vtable                                                         */
 /* ------------------------------------------------------------------------- */
 
-static int prod_aws_init(void *ud, const char *profile, aws_ctx **out) {
+static int prod_aws_init(void *ud, const char *profile, libaws_ctx **out) {
     int rc;
 
     (void)ud;
-    rc = aws_init(out, profile);
+    rc = stackctl_aws_init(out, profile);
     if (rc != 0) {
         return rc;
     }
-    aws_set_abort_hook(*out, cli_abort_check, NULL);
+    libaws_set_abort_hook(*out, cli_abort_check, NULL);
     return 0;
 }
 
 /* Test-only entry point for the production init seam. */
-int provision_prod_aws_init_for_test(const char *profile, aws_ctx **out) {
+int provision_prod_aws_init_for_test(const char *profile, libaws_ctx **out) {
     return prod_aws_init(NULL, profile, out);
 }
 
-static void prod_aws_free(void *ud, aws_ctx *aws) {
+static void prod_aws_free(void *ud, libaws_ctx *aws) {
     (void)ud;
-    aws_free(aws);
+    libaws_ctx_destroy(aws);
 }
 
-static int prod_cfn_create(void *ud, aws_ctx *aws, cfn_client **out) {
+static int prod_cfn_create(void *ud, libaws_ctx *aws, libaws_cfn_client **out) {
     (void)ud;
-    return cfn_client_create(out, aws);
+    return libaws_cfn_client_create(out, aws);
 }
 
-static void prod_cfn_destroy(void *ud, cfn_client *client) {
+static void prod_cfn_destroy(void *ud, libaws_cfn_client *client) {
     (void)ud;
-    cfn_client_destroy(client);
+    libaws_cfn_client_destroy(client);
 }
 
-static int prod_describe(void *ud, cfn_client *client, const char *region,
-                         const char *stack_name, cfn_stack_list *out) {
+static int prod_describe(void *ud, libaws_cfn_client *client, const char *region,
+                         const char *stack_name, libaws_cfn_stack_list *out) {
     (void)ud;
-    return cfn_describe_stacks(client, region, stack_name, out);
+    return libaws_cfn_describe_stacks(client, region, stack_name, out);
 }
 
-static void prod_stack_list_free(void *ud, cfn_stack_list *list) {
+static void prod_stack_list_free(void *ud, libaws_cfn_stack_list *list) {
     (void)ud;
-    cfn_stack_list_free(list);
+    libaws_cfn_stack_list_free(list);
 }
 
-static int prod_create_cs(void *ud, cfn_client *client, const char *region,
-                          const cfn_change_set_spec *spec,
-                          cfn_change_set_result *out) {
+static int prod_create_cs(void *ud, libaws_cfn_client *client, const char *region,
+                          const libaws_cfn_change_set_spec *spec,
+                          libaws_cfn_change_set_result *out) {
     (void)ud;
-    return cfn_create_change_set(client, region, spec, out);
+    return libaws_cfn_create_change_set(client, region, spec, out);
 }
 
-static int prod_wait_cs(void *ud, cfn_client *client, const char *region,
+static int prod_wait_cs(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack, const char *cs, int attempts,
                         int interval, int *timed_out, int *no_changes) {
     (void)ud;
-    return cfn_wait_for_change_set(client, region, stack, cs, attempts, interval,
+    return libaws_cfn_wait_for_change_set(client, region, stack, cs, attempts, interval,
                                    timed_out, no_changes);
 }
 
-static int prod_desc_cs(void *ud, cfn_client *client, const char *region,
+static int prod_desc_cs(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack, const char *cs,
-                        cfn_change_set *out) {
+                        libaws_cfn_change_set *out) {
     (void)ud;
-    return cfn_describe_change_set(client, region, stack, cs, out);
+    return libaws_cfn_describe_change_set(client, region, stack, cs, out);
 }
 
-static void prod_change_set_free(void *ud, cfn_change_set *cs) {
+static void prod_change_set_free(void *ud, libaws_cfn_change_set *cs) {
     (void)ud;
-    cfn_change_set_free(cs);
+    libaws_cfn_change_set_free(cs);
 }
 
-static int prod_execute(void *ud, cfn_client *client, const char *region,
+static int prod_execute(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack, const char *cs) {
     (void)ud;
-    return cfn_execute_change_set(client, region, stack, cs);
+    return libaws_cfn_execute_change_set(client, region, stack, cs);
 }
 
-static int prod_delete_cs(void *ud, cfn_client *client, const char *region,
+static int prod_delete_cs(void *ud, libaws_cfn_client *client, const char *region,
                           const char *stack, const char *cs) {
     (void)ud;
-    return cfn_delete_change_set(client, region, stack, cs);
+    return libaws_cfn_delete_change_set(client, region, stack, cs);
 }
 
-static int prod_wait_stack(void *ud, cfn_client *client, const char *region,
-                           const char *stack, cfn_wait_operation op,
+static int prod_wait_stack(void *ud, libaws_cfn_client *client, const char *region,
+                           const char *stack, libaws_cfn_wait_operation op,
                            int attempts, int interval, int *timed_out) {
     (void)ud;
-    return cfn_wait_for_stack(client, region, stack, op, attempts, interval,
+    return libaws_cfn_wait_for_stack(client, region, stack, op, attempts, interval,
                               timed_out);
 }
 
-static int prod_delete_stack(void *ud, cfn_client *client, const char *region,
+static int prod_delete_stack(void *ud, libaws_cfn_client *client, const char *region,
                              const char *stack) {
     (void)ud;
-    return cfn_delete_stack(client, region, stack);
+    return libaws_cfn_delete_stack(client, region, stack);
 }
 
 /* --- IAM / credentials production seams --------------------------------- */
 
-static int prod_iam_identity(void *ud, aws_ctx *ctx, char **out_arn) {
+static int prod_iam_identity(void *ud, libaws_ctx *ctx, char **out_arn) {
     char *account = NULL;
     char *user_id = NULL;
     int rc;
 
     (void)ud;
-    rc = iam_get_caller_identity(ctx, &account, out_arn, &user_id);
+    rc = libaws_iam_get_caller_identity(ctx, &account, out_arn, &user_id);
     free(account);
     free(user_id);
     return rc;
 }
 
-static int prod_iam_list_keys(void *ud, aws_ctx *ctx, const char *user,
-                              iam_key **out, size_t *out_count) {
+static int prod_iam_list_keys(void *ud, libaws_ctx *ctx, const char *user,
+                              libaws_iam_key **out, size_t *out_count) {
     (void)ud;
-    return iam_list_access_keys(ctx, user, out, out_count);
+    return libaws_iam_list_access_keys(ctx, user, out, out_count);
 }
 
-static int prod_iam_create_key(void *ud, aws_ctx *ctx, const char *user,
-                               iam_key *out) {
+static int prod_iam_create_key(void *ud, libaws_ctx *ctx, const char *user,
+                               libaws_iam_key *out) {
     (void)ud;
-    return iam_create_access_key(ctx, user, out);
+    return libaws_iam_create_access_key(ctx, user, out);
 }
 
-static int prod_iam_delete_key(void *ud, aws_ctx *ctx, const char *user,
+static int prod_iam_delete_key(void *ud, libaws_ctx *ctx, const char *user,
                                const char *key_id) {
     (void)ud;
-    return iam_delete_access_key(ctx, user, key_id);
+    return libaws_iam_delete_access_key(ctx, user, key_id);
 }
 
-static void prod_iam_key_free(void *ud, iam_key *key) {
+static void prod_iam_key_free(void *ud, libaws_iam_key *key) {
     (void)ud;
-    iam_key_free(key);
+    libaws_iam_key_free(key);
 }
 
-static void prod_iam_keys_free(void *ud, iam_key *keys, size_t count) {
+static void prod_iam_keys_free(void *ud, libaws_iam_key *keys, size_t count) {
     (void)ud;
-    iam_keys_free(keys, count);
+    libaws_iam_keys_free(keys, count);
 }
 
 static int credentials_path(char *out, size_t cap) {
@@ -465,8 +466,8 @@ static const provision_ops production_ops = {
     .iam_list_keys = prod_iam_list_keys,
     .iam_create_key = prod_iam_create_key,
     .iam_delete_key = prod_iam_delete_key,
-    .iam_key_free = prod_iam_key_free,
-    .iam_keys_free = prod_iam_keys_free,
+    .libaws_iam_key_free = prod_iam_key_free,
+    .libaws_iam_keys_free = prod_iam_keys_free,
     .credentials_key_id = prod_credentials_key_id,
     .credentials_write = prod_credentials_write,
     .credentials_preflight = prod_credentials_preflight,
@@ -672,7 +673,7 @@ int provision_region_variant(const char *config_dir,
     return strcmp(primary, config_region(cfg)) != 0;
 }
 
-static int key_is_active(const iam_key *keys, size_t count,
+static int key_is_active(const libaws_iam_key *keys, size_t count,
                          const char *key_id) {
     if (key_id == NULL) {
         return 0;
@@ -691,7 +692,7 @@ static int key_is_active(const iam_key *keys, size_t count,
  * live local key is best; otherwise the first Active key; a list with no
  * Active key (both Inactive) can only preserve its first entry.
  */
-static const char *choose_fallback_key(const iam_key *keys, size_t count,
+static const char *choose_fallback_key(const libaws_iam_key *keys, size_t count,
                                        const char *local_key, int local_live) {
     if (local_live) {
         return local_key;
@@ -706,8 +707,8 @@ static const char *choose_fallback_key(const iam_key *keys, size_t count,
 }
 
 static int delete_keys_except(const provision_ops *ops, void *ud,
-                              aws_ctx *admin, const char *user,
-                              const iam_key *keys, size_t count,
+                              libaws_ctx *admin, const char *user,
+                              const libaws_iam_key *keys, size_t count,
                               const char *keep_id) {
     for (size_t i = 0; i < count; i++) {
         int rc;
@@ -743,7 +744,7 @@ static int arn_matches_user(const char *arn, const char *project) {
 
 /*
  * Verify the project caller identity, retrying InvalidClientTokenId (mapped to
- * EACCES by core/iam) while a freshly minted key propagates through IAM. The
+ * EACCES by libaws IAM) while a freshly minted key propagates through IAM. The
  * attempt budget and back-off together span roughly a minute.
  */
 static int verify_project_identity(const provision_ops *ops, void *ud,
@@ -753,7 +754,7 @@ static int verify_project_identity(const provision_ops *ops, void *ud,
     int rc = 0;
 
     for (int attempt = 0; attempt < attempts; attempt++) {
-        aws_ctx *project_aws = NULL;
+        libaws_ctx *project_aws = NULL;
         char *arn = NULL;
 
         rc = ops->aws_init(ud, project, &project_aws);
@@ -788,7 +789,7 @@ static int verify_project_identity(const provision_ops *ops, void *ud,
 }
 
 static int ensure_user_key(const provision_env *env, const provision_ops *ops,
-                           void *ud, aws_ctx *admin, const char *project,
+                           void *ud, libaws_ctx *admin, const char *project,
                            const char *user, const char *profile,
                            int rotate, int is_operator,
                            int *identity_mismatch) {
@@ -803,7 +804,7 @@ static int ensure_user_key(const provision_env *env, const provision_ops *ops,
      * failed write cannot leave the project with no usable key.
      */
     char *local_key = NULL;
-    iam_key *keys = NULL;
+    libaws_iam_key *keys = NULL;
     size_t count = 0;
     size_t created_count = 0;
     char created_id[128] = {0};
@@ -865,7 +866,7 @@ static int ensure_user_key(const provision_env *env, const provision_ops *ops,
                                                  count, local_key)
                             : 0;
         } else if (rc == 0) {
-            iam_key created = {0};
+            libaws_iam_key created = {0};
             char *backup = NULL;
 
             /*
@@ -899,7 +900,7 @@ static int ensure_user_key(const provision_env *env, const provision_ops *ops,
                 }
             }
             free(backup);
-            ops->iam_key_free(ud, &created);
+            ops->libaws_iam_key_free(ud, &created);
         }
         if (rc == 0 && is_operator) {
             int fresh_key = created_count != 0;
@@ -920,13 +921,13 @@ static int ensure_user_key(const provision_env *env, const provision_ops *ops,
         }
     }
 
-    ops->iam_keys_free(ud, keys, count);
+    ops->libaws_iam_keys_free(ud, keys, count);
     free(local_key);
     return rc;
 }
 
 int provision_ensure_keys(const provision_env *env, const provision_ops *ops,
-                          void *ud, aws_ctx *admin_aws,
+                          void *ud, libaws_ctx *admin_aws,
                           int *identity_mismatch) {
     const char *project;
     char ci_user[256];
@@ -957,13 +958,13 @@ int provision_ensure_keys(const provision_env *env, const provision_ops *ops,
 /* Verb body                                                                 */
 /* ------------------------------------------------------------------------- */
 
-static int status_is_healthy(cfn_stack_status status) {
-    return status == CFN_STACK_STATUS_CREATE_COMPLETE ||
-           status == CFN_STACK_STATUS_UPDATE_COMPLETE ||
-           status == CFN_STACK_STATUS_UPDATE_ROLLBACK_COMPLETE;
+static int status_is_healthy(libaws_cfn_stack_status status) {
+    return status == LIBAWS_CFN_STACK_STATUS_CREATE_COMPLETE ||
+           status == LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE ||
+           status == LIBAWS_CFN_STACK_STATUS_UPDATE_ROLLBACK_COMPLETE;
 }
 
-static void add_param(cfn_parameter *params, size_t *count, const char *key,
+static void add_param(libaws_cfn_parameter *params, size_t *count, const char *key,
                       const char *value) {
     snprintf(params[*count].key, sizeof(params[*count].key), "%s", key);
     snprintf(params[*count].value, sizeof(params[*count].value), "%s", value);
@@ -975,24 +976,24 @@ int provision_run(const provision_env *env) {
     void *ud;
     const char *project;
     const char *region;
-    char stack[CFN_STACK_NAME_MAX];
-    char change_set_name[CFN_CHANGE_SET_NAME_MAX];
+    char stack[LIBAWS_CFN_STACK_NAME_MAX];
+    char change_set_name[LIBAWS_CFN_CHANGE_SET_NAME_MAX];
     char repo_root[PATH_MAX];
     char template_path[PATH_MAX];
     char *allocated_root = NULL;
     char *template_body = NULL;
-    aws_ctx *aws = NULL;
-    cfn_client *client = NULL;
-    cfn_stack_list stacks = {0};
-    cfn_change_set_type type = CFN_CHANGE_SET_TYPE_CREATE;
+    libaws_ctx *aws = NULL;
+    libaws_cfn_client *client = NULL;
+    libaws_cfn_stack_list stacks = {0};
+    libaws_cfn_change_set_type type = LIBAWS_CFN_CHANGE_SET_TYPE_CREATE;
     int prior_review = 0;
     int ci_was_enabled = 0;
     operator_union union_cfg;
-    cfn_parameter params[8] = {0};
+    libaws_cfn_parameter params[8] = {0};
     size_t param_count = 0;
-    cfn_change_set_spec spec = {0};
-    cfn_change_set_result result = {0};
-    cfn_change_set change_set = {0};
+    libaws_cfn_change_set_spec spec = {0};
+    libaws_cfn_change_set_result result = {0};
+    libaws_cfn_change_set change_set = {0};
     int timed_out = 0;
     int no_changes = 0;
     int rc;
@@ -1137,15 +1138,15 @@ int provision_run(const provision_env *env) {
 
     rc = ops->describe_stacks(ud, client, region, stack, &stacks);
     if (rc == ENOENT || (rc == 0 && stacks.count == 0)) {
-        type = CFN_CHANGE_SET_TYPE_CREATE;
+        type = LIBAWS_CFN_CHANGE_SET_TYPE_CREATE;
     } else if (rc != 0) {
         fprintf(env->err, "stackctl: cannot describe %s\n", stack);
         rc = CLI_EXIT_AWS;
         goto done;
     } else {
-        cfn_stack_status status = stacks.items[0].status;
+        libaws_cfn_stack_status status = stacks.items[0].status;
 
-        if (cfn_stack_status_is_in_progress(status)) {
+        if (libaws_cfn_stack_status_is_in_progress(status)) {
             fprintf(env->err,
                     "stackctl: another operation is in progress on %s; "
                     "re-run later\n",
@@ -1154,25 +1155,25 @@ int provision_run(const provision_env *env) {
             goto done;
         }
         if (status_is_healthy(status)) {
-            type = CFN_CHANGE_SET_TYPE_UPDATE;
-        } else if (status == CFN_STACK_STATUS_REVIEW_IN_PROGRESS) {
-            type = CFN_CHANGE_SET_TYPE_CREATE;
+            type = LIBAWS_CFN_CHANGE_SET_TYPE_UPDATE;
+        } else if (status == LIBAWS_CFN_STACK_STATUS_REVIEW_IN_PROGRESS) {
+            type = LIBAWS_CFN_CHANGE_SET_TYPE_CREATE;
             prior_review = 1;
-        } else if (status == CFN_STACK_STATUS_ROLLBACK_COMPLETE) {
+        } else if (status == LIBAWS_CFN_STACK_STATUS_ROLLBACK_COMPLETE) {
             fprintf(env->err,
                     "stackctl: %s is in ROLLBACK_COMPLETE (failed create); "
                     "delete the stack, then re-run provision\n",
                     stack);
             rc = CLI_EXIT_AWS;
             goto done;
-        } else if (status == CFN_STACK_STATUS_UPDATE_ROLLBACK_FAILED) {
+        } else if (status == LIBAWS_CFN_STACK_STATUS_UPDATE_ROLLBACK_FAILED) {
             fprintf(env->err,
                     "stackctl: %s is in UPDATE_ROLLBACK_FAILED; run "
                     "`aws cloudformation continue-update-rollback` (manual)\n",
                     stack);
             rc = CLI_EXIT_AWS;
             goto done;
-        } else if (status == CFN_STACK_STATUS_DELETE_FAILED) {
+        } else if (status == LIBAWS_CFN_STACK_STATUS_DELETE_FAILED) {
             fprintf(env->err,
                     "stackctl: %s is in DELETE_FAILED; inspect and remove the "
                     "failed resources, then re-run\n",
@@ -1181,7 +1182,7 @@ int provision_run(const provision_env *env) {
             goto done;
         } else {
             fprintf(env->err, "stackctl: %s is in %s; refusing to proceed\n",
-                    stack, cfn_stack_status_string(status));
+                    stack, libaws_cfn_stack_status_string(status));
             rc = CLI_EXIT_AWS;
             goto done;
         }
@@ -1194,7 +1195,7 @@ int provision_run(const provision_env *env) {
      */
     if (stacks.count > 0) {
         const char *ci_output =
-            cfn_stack_output(&stacks.items[0], "CiUserName");
+            libaws_cfn_stack_output(&stacks.items[0], "CiUserName");
 
         /* Presence is unconditional: the output is "-" when CI is off, so the
          * warning must key on a real user name, not on the output's existence.
@@ -1243,7 +1244,7 @@ int provision_run(const provision_env *env) {
     spec.parameters = params;
     spec.parameter_count = param_count;
     spec.description = "stackctl provision";
-    spec.capabilities = CFN_CAPABILITY_NAMED_IAM;
+    spec.capabilities = LIBAWS_CFN_CAPABILITY_NAMED_IAM;
 
     rc = ops->create_change_set(ud, client, region, &spec, &result);
     if (rc != 0) {
@@ -1381,8 +1382,8 @@ int provision_run(const provision_env *env) {
     }
     timed_out = 0;
     rc = ops->wait_stack(ud, client, region, stack,
-                         type == CFN_CHANGE_SET_TYPE_CREATE ? CFN_WAIT_CREATE
-                                                            : CFN_WAIT_UPDATE,
+                         type == LIBAWS_CFN_CHANGE_SET_TYPE_CREATE ? LIBAWS_CFN_WAIT_CREATE
+                                                            : LIBAWS_CFN_WAIT_UPDATE,
                          180, 5, &timed_out);
     if (rc != 0 || timed_out != 0) {
         fprintf(env->err,

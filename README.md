@@ -9,6 +9,7 @@ It covers:
 - `provision` — account bootstrap: the operator stack, IAM users and local credential profiles.
 - `deploy` — publish an immutable release, verify it, and update the infra stack.
 - `launch` / `terminate` — imperative single-instance lifecycle and DDNS bookkeeping.
+- `reset-ddns` — explicitly set and verify the project DDNS A record.
 - `logs` — collect and preserve instance logs over an agentless SSH session.
 - `status` — read-only observability and preflight checks.
 - `refresh-ami` — move SSM AMI floats into reviewable config pins.
@@ -421,6 +422,19 @@ IP, updates and verifies DDNS, verifies the host key, binds known-hosts, extract
 a staging directory, runs the setup entrypoint from the bundle root, then replaces the previous
 Project-tagged instance.
 
+Immediately after `RunInstances` (before the ready waiter) `launch` tags the new
+instance `SelfTerminate=true`. This tag is required for the instance's own role to
+call `ec2:TerminateInstances` for idle self-termination: the instance-role
+policy grants that action only on instances with `Project=<project>` **and**
+`SelfTerminate=true`. A tag failure fails the launch, terminates the new
+instance, and exits 2. The operator policy includes a `CreateTagsSelfTerminate`
+statement scoped to `ec2:CreateTags` on Project-tagged instances with
+`aws:RequestTag/SelfTerminate=true` and only the `SelfTerminate` tag key. If a
+custom operator policy lacks that exception, grant it (or apply the updated
+operator stack with `provision`) before launching; otherwise `launch` fails at
+the tag step. The normal `CreateTagsOnLaunch` statement remains limited to the
+initial launch tags (`Project`, `Name`, `stackctl:launch-nonce`).
+
 | Flag | Meaning |
 |---|---|
 | `--arch` | `amd64` or `arm64`; required when `ARCH=both`, must match a single-valued `ARCH` if given. |
@@ -487,6 +501,32 @@ bazel run //:stackctl -- --project deploy/aws terminate --instance-id i-01234567
 ```
 
 Exit codes: 0, 1, 2, 3, 5.
+
+### reset-ddns
+
+```text
+reset-ddns [--ip <ipv4>]
+```
+
+Sets the configured DDNS A record to `--ip` (a strict dotted-quad IPv4 address; default
+`0.0.0.0` to park the record) and verifies it against the authoritative nameservers. The verb
+is mutating and lock-holding; it does not support `--dry-run`.
+
+`DDNS_HOST` and `DDNS_DOMAIN` must be configured, otherwise the verb exits 1 before opening
+AWS/SSM clients. The DDNS password is read only from the decrypted SSM SecureString
+`/<project>/ddns/password`; it is never accepted in argv, logged, or emitted in output. An SSM,
+credential or AWS failure exits 2, while a Namecheap update or authoritative verification
+failure exits 5.
+
+Plain text success prints one line naming the FQDN, target IP and verification. Under `--json`,
+stdout is exactly one object with `verb`, `host`, `domain`, `ip`, `updated` and `verified`.
+
+```bash
+bazel run //:stackctl -- --project deploy/aws reset-ddns --ip 203.0.113.10
+bazel run //:stackctl -- --project deploy/aws --json reset-ddns
+```
+
+Exit codes: 0, 1, 2, 5.
 
 ### logs
 
@@ -767,8 +807,8 @@ stackctl/
 ```
 
 One coarse lock is held for the entire duration of every mutating verb (`provision`, `deploy`,
-`launch`, `terminate`, `refresh-ami`, `start`, `stop`, `logs`). `status` is lockless. `--lock-timeout`
-bounds the wait; expiry exits 1.
+`launch`, `terminate`, `reset-ddns`, `refresh-ami`, `start`, `stop`, `logs`). `status` is
+lockless. `--lock-timeout` bounds the wait; expiry exits 1.
 
 Every locked verb appends to `operations.log`. Secrets are never written there. `status` does
 not write to it.
@@ -837,30 +877,25 @@ recreate the stack fresh. Otherwise CloudFormation fails with `BucketAlreadyOwne
 ```text
 core/
   config/       .env parsing, validation, repo-root resolution
-  crypto/       SHA-256, HMAC-SHA256, SigV4 (hand-rolled)
   ini/          ~/.aws/credentials upsert with timestamped backup
   state/        XDG state dir, lock, bindings, launch/release/audit records
   ssh/          ssh(1)/scp(1) argv builder and sentinel-aware exec
   knownhosts/   dedicated host-key store
-  aws/          single AWS HTTP seam: curl + SigV4, retries, waiters
-  cfn/ ec2/     request builders and response parsers over core/aws
-  s3/ ssm/
-  iam/          STS/IAM Query calls over the same seam
   ddns/         Namecheap update over curl (its own seam)
   dns/          c-ares queries to authoritative nameservers
   cli/          cli_ctx, shared output/confirm helpers, verb implementations
   main.c        thin entry point
 deploy/         canonical CFN templates + structural template checker
 tests/          integration, contract and link-seam tests
-third_party/    vendored dependency BUILD overlays
-tools/lint/     hermetic lint drivers and in-repo Markdown/YAML checkers
+third_party/    vendored dependency BUILD overlays + libaws pin/extension
+tools/          hermetic lint drivers, Markdown/YAML checkers, Bazel platforms
 ```
 
 Module rules:
 
 - `config` is the only module that reads files at startup; downstream modules take typed values.
-- `aws` is the single AWS-API seam. Only `cfn`, `ec2`, `s3`, `ssm` and `iam` build requests over
-  it.
+- `libaws` (consumed through `//third_party/libaws`) is the single AWS-API seam: CFN, EC2, S3,
+  SSM, IAM and signing live there, and stackctl uses the public `libaws_*` API.
 - The only other network users are `ddns`, `dns`, and `status`'s single `IP_ECHO_URL` fetch.
   A link-time test asserts that no other translation unit references socket symbols.
 - `ssh` never links a libssh; it execs OpenSSH with a controlled argv and the dedicated store.
@@ -903,9 +938,8 @@ Conventions:
   the implementation makes it pass; refactoring keeps the suite green without changing behavior.
 - **Error model.** Library functions return 0 or a non-zero errno-style code with out-params
   for results. Only CLI verb layers call `exit`-class helpers.
-- **Naming.** Public symbols are prefixed with the module name (`config_`, `crypto_`, `sigv4_`,
-  `aws_`, `cfn_`, `ec2_`, `s3_`, `ssm_`, `iam_`, `ddns_`, `dns_`, `ini_`, `state_`, `sshc_`,
-  `kh_`, `cli_`).
+- **Naming.** Public symbols are prefixed with the module name (`config_`, `ddns_`, `dns_`,
+  `ini_`, `state_`, `sshc_`, `kh_`, `cli_`; libaws symbols use the `libaws_` prefix).
 - **Streams.** stdout is reserved for CLI output, including the single `--json` document.
   Diagnostics, warnings and prompts go to stderr.
 - **JSON.** yyjson only.

@@ -212,7 +212,7 @@ typedef struct pfake {
     int trace_count;
 
     int stack_present;
-    cfn_stack_status status;
+    libaws_cfn_stack_status status;
     int create_rc;
     int change_count;
     int execute_rc;
@@ -256,36 +256,36 @@ static int ptrace_index(const pfake *f, int tag) {
     return -1;
 }
 
-static int p_aws_init(void *ud, const char *profile, aws_ctx **out) {
+static int p_aws_init(void *ud, const char *profile, libaws_ctx **out) {
     pfake *f = ud;
 
     (void)profile;
     ptrace(f, PT_AWS_INIT);
-    *out = (aws_ctx *)f;
+    *out = (libaws_ctx *)f;
     return 0;
 }
 
-static void p_aws_free(void *ud, aws_ctx *aws) {
+static void p_aws_free(void *ud, libaws_ctx *aws) {
     (void)ud;
     (void)aws;
 }
 
-static int p_cfn_create(void *ud, aws_ctx *aws, cfn_client **out) {
+static int p_cfn_create(void *ud, libaws_ctx *aws, libaws_cfn_client **out) {
     pfake *f = ud;
 
     (void)aws;
     ptrace(f, PT_CFN_CREATE);
-    *out = (cfn_client *)f;
+    *out = (libaws_cfn_client *)f;
     return 0;
 }
 
-static void p_cfn_destroy(void *ud, cfn_client *client) {
+static void p_cfn_destroy(void *ud, libaws_cfn_client *client) {
     (void)ud;
     (void)client;
 }
 
-static int p_describe(void *ud, cfn_client *client, const char *region,
-                      const char *name, cfn_stack_list *out) {
+static int p_describe(void *ud, libaws_cfn_client *client, const char *region,
+                      const char *name, libaws_cfn_stack_list *out) {
     pfake *f = ud;
 
     (void)client;
@@ -304,7 +304,7 @@ static int p_describe(void *ud, cfn_client *client, const char *region,
     return 0;
 }
 
-static void p_stack_list_free(void *ud, cfn_stack_list *list) {
+static void p_stack_list_free(void *ud, libaws_cfn_stack_list *list) {
     (void)ud;
     if (list != NULL) {
         free(list->items);
@@ -313,9 +313,9 @@ static void p_stack_list_free(void *ud, cfn_stack_list *list) {
     }
 }
 
-static int p_create_cs(void *ud, cfn_client *client, const char *region,
-                       const cfn_change_set_spec *spec,
-                       cfn_change_set_result *out) {
+static int p_create_cs(void *ud, libaws_cfn_client *client, const char *region,
+                       const libaws_cfn_change_set_spec *spec,
+                       libaws_cfn_change_set_result *out) {
     pfake *f = ud;
 
     (void)client;
@@ -326,7 +326,7 @@ static int p_create_cs(void *ud, cfn_client *client, const char *region,
     return f->create_rc;
 }
 
-static int p_wait_cs(void *ud, cfn_client *client, const char *region,
+static int p_wait_cs(void *ud, libaws_cfn_client *client, const char *region,
                      const char *stack, const char *cs, int attempts,
                      int interval, int *timed_out, int *no_changes) {
     pfake *f = ud;
@@ -347,9 +347,9 @@ static int p_wait_cs(void *ud, cfn_client *client, const char *region,
     return f->wait_cs_rc;
 }
 
-static int p_desc_cs(void *ud, cfn_client *client, const char *region,
+static int p_desc_cs(void *ud, libaws_cfn_client *client, const char *region,
                      const char *stack, const char *cs,
-                     cfn_change_set *out) {
+                     libaws_cfn_change_set *out) {
     pfake *f = ud;
 
     (void)client;
@@ -358,16 +358,16 @@ static int p_desc_cs(void *ud, cfn_client *client, const char *region,
     (void)cs;
     ptrace(f, PT_DESC_CS);
     out->change_count = (size_t)f->change_count;
-    out->execution_status = CFN_CHANGE_SET_EXECUTION_AVAILABLE;
+    out->execution_status = LIBAWS_CFN_CHANGE_SET_EXECUTION_AVAILABLE;
     return 0;
 }
 
-static void p_change_set_free(void *ud, cfn_change_set *cs) {
+static void p_change_set_free(void *ud, libaws_cfn_change_set *cs) {
     (void)ud;
     (void)cs;
 }
 
-static int p_execute(void *ud, cfn_client *client, const char *region,
+static int p_execute(void *ud, libaws_cfn_client *client, const char *region,
                      const char *stack, const char *cs) {
     pfake *f = ud;
 
@@ -380,7 +380,7 @@ static int p_execute(void *ud, cfn_client *client, const char *region,
     return f->execute_rc;
 }
 
-static int p_delete_cs(void *ud, cfn_client *client, const char *region,
+static int p_delete_cs(void *ud, libaws_cfn_client *client, const char *region,
                        const char *stack, const char *cs) {
     pfake *f = ud;
 
@@ -393,8 +393,8 @@ static int p_delete_cs(void *ud, cfn_client *client, const char *region,
     return f->delete_cs_rc;
 }
 
-static int p_wait_stack(void *ud, cfn_client *client, const char *region,
-                        const char *stack, cfn_wait_operation op, int attempts,
+static int p_wait_stack(void *ud, libaws_cfn_client *client, const char *region,
+                        const char *stack, libaws_cfn_wait_operation op, int attempts,
                         int interval, int *timed_out) {
     pfake *f = ud;
 
@@ -411,7 +411,7 @@ static int p_wait_stack(void *ud, cfn_client *client, const char *region,
     return f->wait_stack_rc;
 }
 
-static int p_delete_stack(void *ud, cfn_client *client, const char *region,
+static int p_delete_stack(void *ud, libaws_cfn_client *client, const char *region,
                           const char *stack) {
     pfake *f = ud;
 
@@ -422,7 +422,7 @@ static int p_delete_stack(void *ud, cfn_client *client, const char *region,
     return f->delete_stack_rc;
 }
 
-static int p_identity(void *ud, aws_ctx *ctx, char **out_arn) {
+static int p_identity(void *ud, libaws_ctx *ctx, char **out_arn) {
     pfake *f = ud;
 
     (void)ctx;
@@ -433,8 +433,8 @@ static int p_identity(void *ud, aws_ctx *ctx, char **out_arn) {
     return *out_arn != NULL ? 0 : ENOMEM;
 }
 
-static int p_list_keys(void *ud, aws_ctx *ctx, const char *user,
-                       iam_key **out, size_t *out_count) {
+static int p_list_keys(void *ud, libaws_ctx *ctx, const char *user,
+                       libaws_iam_key **out, size_t *out_count) {
     pfake *f = ud;
     int is_ci = user != NULL && strstr(user, "-ci") != NULL;
     int count = is_ci ? f->ci_key_count : f->op_key_count;
@@ -460,8 +460,8 @@ static int p_list_keys(void *ud, aws_ctx *ctx, const char *user,
     return 0;
 }
 
-static int p_create_key(void *ud, aws_ctx *ctx, const char *user,
-                        iam_key *out) {
+static int p_create_key(void *ud, libaws_ctx *ctx, const char *user,
+                        libaws_iam_key *out) {
     pfake *f = ud;
     char id[64];
 
@@ -476,7 +476,7 @@ static int p_create_key(void *ud, aws_ctx *ctx, const char *user,
     return 0;
 }
 
-static int p_delete_key(void *ud, aws_ctx *ctx, const char *user,
+static int p_delete_key(void *ud, libaws_ctx *ctx, const char *user,
                         const char *key_id) {
     pfake *f = ud;
 
@@ -491,7 +491,7 @@ static int p_delete_key(void *ud, aws_ctx *ctx, const char *user,
     return 0;
 }
 
-static void p_key_free(void *ud, iam_key *key) {
+static void p_key_free(void *ud, libaws_iam_key *key) {
     (void)ud;
     free(key->user_name);
     free(key->access_key_id);
@@ -501,7 +501,7 @@ static void p_key_free(void *ud, iam_key *key) {
     memset(key, 0, sizeof *key);
 }
 
-static void p_keys_free(void *ud, iam_key *keys, size_t count) {
+static void p_keys_free(void *ud, libaws_iam_key *keys, size_t count) {
     (void)ud;
     if (keys == NULL) {
         return;
@@ -576,8 +576,8 @@ static const provision_ops P_OPS = {
     .iam_list_keys = p_list_keys,
     .iam_create_key = p_create_key,
     .iam_delete_key = p_delete_key,
-    .iam_key_free = p_key_free,
-    .iam_keys_free = p_keys_free,
+    .libaws_iam_key_free = p_key_free,
+    .libaws_iam_keys_free = p_keys_free,
     .credentials_key_id = p_cred_read,
     .credentials_write = p_cred_write,
     .retry_pause = p_retry_pause,
@@ -711,7 +711,7 @@ typedef struct dfake {
     int prune_rc;
 
     int stack_present;
-    cfn_stack_status status;
+    libaws_cfn_stack_status status;
     int change_count;
     int execute_rc;
     int wait_cs_rc;
@@ -752,24 +752,24 @@ static int dtrace_nth_index(const dfake *f, int tag, int nth) {
     return -1;
 }
 
-static int d_aws_init(void *ud, const char *profile, aws_ctx **out) {
+static int d_aws_init(void *ud, const char *profile, libaws_ctx **out) {
     (void)profile;
-    *out = (aws_ctx *)ud;
+    *out = (libaws_ctx *)ud;
     return 0;
 }
 
-static void d_aws_free(void *ud, aws_ctx *aws) {
+static void d_aws_free(void *ud, libaws_ctx *aws) {
     (void)ud;
     (void)aws;
 }
 
-static int d_cfn_create(void *ud, aws_ctx *aws, cfn_client **out) {
+static int d_cfn_create(void *ud, libaws_ctx *aws, libaws_cfn_client **out) {
     (void)aws;
-    *out = (cfn_client *)ud;
+    *out = (libaws_cfn_client *)ud;
     return 0;
 }
 
-static void d_cfn_destroy(void *ud, cfn_client *client) {
+static void d_cfn_destroy(void *ud, libaws_cfn_client *client) {
     (void)ud;
     (void)client;
 }
@@ -883,8 +883,8 @@ static int d_publish(void *ud, const char *bucket, const char *tag,
     return 0;
 }
 
-static int d_describe(void *ud, cfn_client *client, const char *region,
-                      const char *name, cfn_stack_list *out) {
+static int d_describe(void *ud, libaws_cfn_client *client, const char *region,
+                      const char *name, libaws_cfn_stack_list *out) {
     dfake *f = ud;
 
     (void)client;
@@ -903,7 +903,7 @@ static int d_describe(void *ud, cfn_client *client, const char *region,
     return 0;
 }
 
-static void d_stack_list_free(void *ud, cfn_stack_list *list) {
+static void d_stack_list_free(void *ud, libaws_cfn_stack_list *list) {
     (void)ud;
     if (list != NULL) {
         free(list->items);
@@ -912,9 +912,9 @@ static void d_stack_list_free(void *ud, cfn_stack_list *list) {
     }
 }
 
-static int d_create_cs(void *ud, cfn_client *client, const char *region,
-                       const cfn_change_set_spec *spec,
-                       cfn_change_set_result *out) {
+static int d_create_cs(void *ud, libaws_cfn_client *client, const char *region,
+                       const libaws_cfn_change_set_spec *spec,
+                       libaws_cfn_change_set_result *out) {
     dfake *f = ud;
 
     (void)client;
@@ -925,7 +925,7 @@ static int d_create_cs(void *ud, cfn_client *client, const char *region,
     return 0;
 }
 
-static int d_wait_cs(void *ud, cfn_client *client, const char *region,
+static int d_wait_cs(void *ud, libaws_cfn_client *client, const char *region,
                      const char *stack, const char *cs, int attempts,
                      int interval, int *timed_out, int *no_changes) {
     dfake *f = ud;
@@ -946,9 +946,9 @@ static int d_wait_cs(void *ud, cfn_client *client, const char *region,
     return f->wait_cs_rc;
 }
 
-static int d_desc_cs(void *ud, cfn_client *client, const char *region,
+static int d_desc_cs(void *ud, libaws_cfn_client *client, const char *region,
                      const char *stack, const char *cs,
-                     cfn_change_set *out) {
+                     libaws_cfn_change_set *out) {
     dfake *f = ud;
 
     (void)client;
@@ -957,16 +957,16 @@ static int d_desc_cs(void *ud, cfn_client *client, const char *region,
     (void)cs;
     dtrace(f, DT_DESC_CS);
     out->change_count = (size_t)f->change_count;
-    out->execution_status = CFN_CHANGE_SET_EXECUTION_AVAILABLE;
+    out->execution_status = LIBAWS_CFN_CHANGE_SET_EXECUTION_AVAILABLE;
     return 0;
 }
 
-static void d_change_set_free(void *ud, cfn_change_set *cs) {
+static void d_change_set_free(void *ud, libaws_cfn_change_set *cs) {
     (void)ud;
     (void)cs;
 }
 
-static int d_execute(void *ud, cfn_client *client, const char *region,
+static int d_execute(void *ud, libaws_cfn_client *client, const char *region,
                      const char *stack, const char *cs) {
     dfake *f = ud;
 
@@ -979,7 +979,7 @@ static int d_execute(void *ud, cfn_client *client, const char *region,
     return f->execute_rc;
 }
 
-static int d_delete_cs(void *ud, cfn_client *client, const char *region,
+static int d_delete_cs(void *ud, libaws_cfn_client *client, const char *region,
                        const char *stack, const char *cs) {
     dfake *f = ud;
 
@@ -992,8 +992,8 @@ static int d_delete_cs(void *ud, cfn_client *client, const char *region,
     return f->delete_cs_rc;
 }
 
-static int d_wait_stack(void *ud, cfn_client *client, const char *region,
-                        const char *stack, cfn_wait_operation op, int attempts,
+static int d_wait_stack(void *ud, libaws_cfn_client *client, const char *region,
+                        const char *stack, libaws_cfn_wait_operation op, int attempts,
                         int interval, int *timed_out) {
     dfake *f = ud;
 
@@ -1010,7 +1010,7 @@ static int d_wait_stack(void *ud, cfn_client *client, const char *region,
     return f->wait_stack_rc;
 }
 
-static int d_delete_stack(void *ud, cfn_client *client, const char *region,
+static int d_delete_stack(void *ud, libaws_cfn_client *client, const char *region,
                           const char *stack) {
     (void)ud;
     (void)client;
@@ -1164,7 +1164,7 @@ static void scenario_deploy(fixture *fx) {
     deploy_base(&f);
     f.rel_exists = 1;
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_CREATE_COMPLETE;
+    f.status = LIBAWS_CFN_STACK_STATUS_CREATE_COMPLETE;
     CHECK(run_deploy(fx, &f, "v1.1.0", 0, CLI_CONFIRM_YES) == CLI_EXIT_OK,
           "rollback succeeds");
     CHECK(f.publish_count == 0, "rollback never publishes");

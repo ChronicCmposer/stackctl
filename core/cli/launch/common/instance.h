@@ -23,16 +23,16 @@
 #include <stdio.h>
 
 #include "cli.h"
-#include "core/cfn/cfn.h"
+#include "libaws/cfn.h"
 #include "core/ddns/ddns.h"
 #include "core/dns/dns.h"
-#include "core/ec2/ec2.h"
-#include "core/iam/iam.h"
+#include "libaws/ec2.h"
+#include "libaws/iam.h"
 #include "core/knownhosts/knownhosts.h"
 #include "core/logs/logs.h"
-#include "core/s3/s3.h"
+#include "libaws/s3.h"
 #include "core/ssh/ssh.h"
-#include "core/ssm/ssm.h"
+#include "libaws/ssm.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -126,34 +126,36 @@ bool instance_config_has(const instance_config *cfg, const char *key);
  * orchestration can be driven entirely by fakes.
  */
 typedef struct instance_services {
-    aws_ctx *aws;
-    ec2_client *ec2;
-    ssm_client *ssm;
-    cfn_client *cfn;
-    s3_client *s3;
+    libaws_ctx *aws;
+    libaws_ec2_client *ec2;
+    libaws_ssm_client *ssm;
+    libaws_cfn_client *cfn;
+    libaws_s3_client *s3;
 
-    int (*ec2_run_instances)(ec2_client *, const ec2_run_spec *,
-                             ec2_run_result *);
-    int (*ec2_describe_instances)(ec2_client *, const ec2_filter *, size_t,
-                                  ec2_instance_list *);
-    int (*ec2_describe_images)(ec2_client *, const char *const *, size_t,
-                               ec2_image_list *);
-    int (*ec2_terminate_instances)(ec2_client *, const char *const *, size_t,
-                                   ec2_terminate_result *);
-    int (*ec2_wait_running)(ec2_client *, const char *, int, int, ec2_instance *,
+    int (*libaws_ec2_run_instances)(libaws_ec2_client *, const libaws_ec2_run_spec *,
+                             libaws_ec2_run_result *);
+    int (*libaws_ec2_describe_instances)(libaws_ec2_client *, const libaws_ec2_filter *, size_t,
+                                  libaws_ec2_instance_list *);
+    int (*libaws_ec2_describe_images)(libaws_ec2_client *, const char *const *, size_t,
+                               libaws_ec2_image_list *);
+    int (*libaws_ec2_terminate_instances)(libaws_ec2_client *, const char *const *, size_t,
+                                   int dry_run, libaws_ec2_terminate_result *);
+    int (*libaws_ec2_tag_instances)(libaws_ec2_client *, const char *const *, size_t,
+                                    const libaws_ec2_tag *, size_t);
+    int (*ec2_wait_running)(libaws_ec2_client *, const char *, int, int, libaws_ec2_instance *,
                             int *);
-    int (*ec2_wait_terminated)(ec2_client *, const char *const *, size_t, int,
+    int (*libaws_ec2_wait_terminated)(libaws_ec2_client *, const char *const *, size_t, int,
                                int, int *);
-    int (*ec2_get_console_output)(ec2_client *, const char *, char **);
+    int (*libaws_ec2_get_console_output)(libaws_ec2_client *, const char *, char **);
 
-    int (*cfn_describe_stacks)(cfn_client *, const char *, const char *,
-                               cfn_stack_list *);
-    int (*ssm_get_parameter)(ssm_client *, const char *, int, ssm_parameter *);
-    int (*s3_head_object)(s3_client *, const char *, const char *,
+    int (*libaws_cfn_describe_stacks)(libaws_cfn_client *, const char *, const char *,
+                               libaws_cfn_stack_list *);
+    int (*libaws_ssm_get_parameter)(libaws_ssm_client *, const char *, int, libaws_ssm_parameter *);
+    int (*libaws_s3_head_object)(libaws_s3_client *, const char *, const char *,
                           unsigned long long *, char *);
-    int (*s3_list_objects)(s3_client *, const char *, const char *,
-                           s3_object_list *);
-    int (*s3_get_object)(s3_client *, const char *, const char *, char **,
+    int (*s3_list_objects)(libaws_s3_client *, const char *, const char *,
+                           libaws_s3_object_list *);
+    int (*libaws_s3_get_object)(libaws_s3_client *, const char *, const char *, char **,
                          size_t *);
 
     int (*dns_a_record)(const char *, const char *, char *, bool *);
@@ -190,10 +192,10 @@ typedef struct instance_services {
     int (*tool_available)(const char *name);
 
     /* STS identity guard (status). NULL in tests that do not exercise it. */
-    int (*iam_get_caller_identity)(aws_ctx *, char **, char **, char **);
+    int (*libaws_iam_get_caller_identity)(libaws_ctx *, char **, char **, char **);
 
     /* Collector for terminate/launch-failure. NULL => skip collection (tests). */
-    int (*logs_collect)(const logs_request *, logs_ssh_capture_fn, s3_client *,
+    int (*logs_collect)(const logs_request *, logs_ssh_capture_fn, libaws_s3_client *,
                         logs_put_fn, logs_result *);
 } instance_services;
 
@@ -321,9 +323,28 @@ int instance_dns_verify(instance_runtime *rt, const char *expected_ip,
  */
 int instance_ddns_password(instance_runtime *rt, char *out, size_t cap);
 
+/* Stage reached by instance_ddns_apply() when it fails (0 on success). */
+typedef enum instance_ddns_stage {
+    INSTANCE_DDNS_STAGE_SSM = 1,
+    INSTANCE_DDNS_STAGE_UPDATE = 2,
+    INSTANCE_DDNS_STAGE_VERIFY = 3,
+} instance_ddns_stage;
+
+/*
+ * Shared DDNS update path: read the password from SSM, set the A record to
+ * `target_ip`, wipe the password, then verify authoritatively within the
+ * runtime's bounded retry policy. Returns 0 on success or a non-zero
+ * errno-style code; `*stage` (optional) receives the failing stage.
+ */
+int instance_ddns_apply(instance_runtime *rt, const char *target_ip,
+                        bool *updated, instance_ddns_stage *stage);
+
 /* ------------------------------------------------------------------------- */
 /* Pure helpers                                                              */
 /* ------------------------------------------------------------------------- */
+
+/* True when `text` is a strict dotted-quad IPv4 address. */
+bool instance_ipv4_valid(const char *text);
 
 /* Base64 (standard alphabet) encode/decode. Return 0 or an errno-style code. */
 int instance_base64_encode(const unsigned char *data, size_t len, char *out,
@@ -427,10 +448,10 @@ int instance_nonce(char out[33]);
  * park address `0.0.0.0`. Returns the chosen IP (never NULL).
  */
 const char *instance_restore_ip(const char *snapshot_ip,
-                                const ec2_instance_list *list);
+                                const libaws_ec2_instance_list *list);
 
 /* Look up one instance by id in a list; NULL when absent. */
-const ec2_instance *instance_find(const ec2_instance_list *list,
+const libaws_ec2_instance *instance_find(const libaws_ec2_instance_list *list,
                                   const char *instance_id);
 
 #ifdef __cplusplus

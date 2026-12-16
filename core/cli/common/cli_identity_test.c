@@ -1,14 +1,15 @@
 /*
  * cli_identity_test.c — C1 identity guard + signal-consumed bookkeeping.
  *
- * Drives cli_assert_operator_identity through the core/iam fake transport so no
+ * Drives cli_assert_operator_identity through the libaws fake transport so no
  * network or credentials are needed. Asserts the suffix match, the dedicated
  * assumed-role rejection, the STS-failure mapping, and the consumed flag.
  */
 
 #include "cli.h"
-#include "iam.h"
-#include "iam_internal.h"
+#include "libaws/aws.h"
+#include "libaws/iam.h"
+#include "libaws/internal/aws_internal.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -35,7 +36,7 @@ typedef struct fake_transport {
     int calls;
 } fake_transport;
 
-static int fake_send(aws_ctx *aws, const aws_req *req, aws_resp *resp, void *ud) {
+static int fake_send(libaws_ctx *aws, const libaws_req *req, libaws_resp *resp, void *ud) {
     fake_transport *fake = ud;
 
     (void)aws;
@@ -58,10 +59,6 @@ static int fake_send(aws_ctx *aws, const aws_req *req, aws_resp *resp, void *ud)
     return 0;
 }
 
-/* aws_ctx is opaque and never dereferenced by the fake transport. */
-static char fake_aws_storage;
-
-static aws_ctx *fake_ctx(void) { return (aws_ctx *)&fake_aws_storage; }
 
 /* --- stderr capture ----------------------------------------------------- */
 
@@ -122,12 +119,16 @@ static int run_guard(const char *arn, int fail_with, char *stderr_out,
     char *xml = arn != NULL ? identity_xml(arn) : NULL;
     int rc;
 
+    libaws_ctx *ctx = NULL;
+    CHECK(libaws_ctx_create(&ctx, NULL) == 0, "fake libaws context creates");
+    if (ctx != NULL) {
+        libaws_ctx_set_request_transport(ctx, fake_send, &fake);
+    }
     fake.body = xml;
-    iam_test_set_transport(fake_send, &fake);
     capture_begin();
-    rc = cli_assert_operator_identity(fake_ctx(), "demo");
+    rc = cli_assert_operator_identity(ctx, "demo");
     capture_end(stderr_out, stderr_cap);
-    iam_test_set_transport(NULL, NULL);
+    libaws_ctx_destroy(ctx);
     free(xml);
     CHECK(fake.calls == 1, "one STS call");
     return rc;

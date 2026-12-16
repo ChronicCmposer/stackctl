@@ -400,7 +400,7 @@ static int nonce_recorded(instance_runtime *rt, const char *nonce) {
     return found;
 }
 
-static const char *effective_ami(instance_runtime *rt, const cfn_stack *stack,
+static const char *effective_ami(instance_runtime *rt, const libaws_cfn_stack *stack,
                                  const char *arch, char *buffer, size_t cap,
                                  status_report *report) {
     const char *policy = rt->cfg.ami_policy;
@@ -412,14 +412,14 @@ static const char *effective_ami(instance_runtime *rt, const cfn_stack *stack,
     if (strcmp(policy, "pinned") == 0) {
         /* Under a pin the stack is the only source; config is not a fallback. */
         const char *value =
-            stack != NULL ? cfn_stack_parameter(stack, stack_key) : NULL;
+            stack != NULL ? libaws_cfn_stack_parameter(stack, stack_key) : NULL;
 
         snprintf(buffer, cap, "%s", value != NULL ? value : "");
         return buffer;
     }
     {
         char name[INST_SSM_PARAM_MAX];
-        ssm_parameter parameter;
+        libaws_ssm_parameter parameter;
         int rc;
 
         if (strcmp(policy, "baked") == 0) {
@@ -434,18 +434,18 @@ static const char *effective_ami(instance_runtime *rt, const cfn_stack *stack,
             return NULL;
         }
         memset(&parameter, 0, sizeof parameter);
-        rc = rt->svc.ssm_get_parameter(rt->svc.ssm, name, 0, &parameter);
+        rc = rt->svc.libaws_ssm_get_parameter(rt->svc.ssm, name, 0, &parameter);
         if (rc != 0) {
             return NULL;
         }
         snprintf(buffer, cap, "%s",
                  parameter.value != NULL ? parameter.value : "");
-        ssm_parameter_free(&parameter);
+        libaws_ssm_parameter_free(&parameter);
         return buffer;
     }
 }
 
-static int ami_preflight(instance_runtime *rt, const cfn_stack *stack,
+static int ami_preflight(instance_runtime *rt, const libaws_cfn_stack *stack,
                          status_report *report) {
     const char *archs[2];
     size_t arch_count = 0;
@@ -460,7 +460,7 @@ static int ami_preflight(instance_runtime *rt, const cfn_stack *stack,
         char ami[INST_AMI_ID_MAX];
         const char *id =
             effective_ami(rt, stack, archs[i], ami, sizeof ami, report);
-        ec2_image_list images;
+        libaws_ec2_image_list images;
         int rc;
 
         if (id == NULL || id[0] == '\0') {
@@ -468,24 +468,24 @@ static int ami_preflight(instance_runtime *rt, const cfn_stack *stack,
                                  "no effective AMI for %s in %s", archs[i],
                                  rt->cfg.region);
         }
-        if (rt->svc.ec2_describe_images == NULL) {
+        if (rt->svc.libaws_ec2_describe_images == NULL) {
             continue;
         }
         memset(&images, 0, sizeof images);
-        rc = rt->svc.ec2_describe_images(rt->svc.ec2, &id, 1, &images);
+        rc = rt->svc.libaws_ec2_describe_images(rt->svc.ec2, &id, 1, &images);
         if (rc != 0) {
-            ec2_image_list_free(&images);
+            libaws_ec2_image_list_free(&images);
             return instance_fail(rt, CLI_EXIT_AWS,
                                  "cannot resolve AMI %s in %s", id,
                                  rt->cfg.region);
         }
         if (images.count == 0) {
-            ec2_image_list_free(&images);
+            libaws_ec2_image_list_free(&images);
             return instance_fail(rt, CLI_EXIT_USAGE,
                                  "AMI %s does not exist in %s", id,
                                  rt->cfg.region);
         }
-        ec2_image_list_free(&images);
+        libaws_ec2_image_list_free(&images);
     }
     return CLI_EXIT_OK;
 }
@@ -498,10 +498,10 @@ static int identity_guard(instance_runtime *rt) {
     size_t suffix_len;
     int rc;
 
-    if (rt->svc.iam_get_caller_identity == NULL) {
+    if (rt->svc.libaws_iam_get_caller_identity == NULL) {
         return CLI_EXIT_OK;
     }
-    rc = rt->svc.iam_get_caller_identity(rt->svc.aws, NULL, &arn, NULL);
+    rc = rt->svc.libaws_iam_get_caller_identity(rt->svc.aws, NULL, &arn, NULL);
     if (rc != 0) {
         free(arn);
         return instance_fail(rt, CLI_EXIT_AWS,
@@ -612,7 +612,7 @@ static int release_tag_order(const char *left, const char *right) {
 }
 
 /* List the pinned release's manifest members and manifest-less prefixes. */
-static void release_health(instance_runtime *rt, const cfn_stack *stack,
+static void release_health(instance_runtime *rt, const libaws_cfn_stack *stack,
                            status_report *report) {
     char key[512];
     char *manifest = NULL;
@@ -624,8 +624,8 @@ static void release_health(instance_runtime *rt, const cfn_stack *stack,
     if (stack == NULL) {
         return;
     }
-    tag = cfn_stack_tag(stack, "stackctl:release-tag");
-    bucket = cfn_stack_output(stack, "ArtifactBucketName");
+    tag = libaws_cfn_stack_tag(stack, "stackctl:release-tag");
+    bucket = libaws_cfn_stack_output(stack, "ArtifactBucketName");
     if (tag == NULL || tag[0] == '\0' || bucket == NULL || bucket[0] == '\0') {
         return;
     }
@@ -634,8 +634,8 @@ static void release_health(instance_runtime *rt, const cfn_stack *stack,
         return;
     }
 
-    if (rt->svc.s3_get_object != NULL) {
-        rc = rt->svc.s3_get_object(rt->svc.s3, bucket, key, &manifest, &len);
+    if (rt->svc.libaws_s3_get_object != NULL) {
+        rc = rt->svc.libaws_s3_get_object(rt->svc.s3, bucket, key, &manifest, &len);
         if (rc == ENOENT) {
             add_warning(report,
                         "release manifest for %s is missing from bucket %s",
@@ -667,15 +667,15 @@ static void release_health(instance_runtime *rt, const cfn_stack *stack,
                     snprintf(member->name, sizeof member->name, "%s", name);
                     snprintf(member->sha, sizeof member->sha, "%s", sha);
                     member->present = -1;
-                    if (rt->svc.s3_head_object != NULL) {
+                    if (rt->svc.libaws_s3_head_object != NULL) {
                         char member_key[768];
                         unsigned long long size = 0;
-                        char etag[S3_ETAG_MAX];
+                        char etag[LIBAWS_S3_ETAG_MAX];
                         int head_rc;
 
                         snprintf(member_key, sizeof member_key,
                                  "releases/%s/%s", tag, name);
-                        head_rc = rt->svc.s3_head_object(
+                        head_rc = rt->svc.libaws_s3_head_object(
                             rt->svc.s3, bucket, member_key, &size, etag);
                         if (head_rc == ENOENT) {
                             member->present = 0;
@@ -698,7 +698,7 @@ static void release_health(instance_runtime *rt, const cfn_stack *stack,
     }
 
     if (rt->svc.s3_list_objects != NULL) {
-        s3_object_list list;
+        libaws_s3_object_list list;
         char prefixes[STATUS_MAX_GARBAGE][STATUS_PREFIX_LEN];
         size_t prefix_count = 0;
 
@@ -773,7 +773,7 @@ static void release_health(instance_runtime *rt, const cfn_stack *stack,
                 }
             }
         }
-        s3_object_list_free(&list);
+        libaws_s3_object_list_free(&list);
     }
 
     if (report->latest_release[0] != '\0') {
@@ -789,7 +789,7 @@ static void release_health(instance_runtime *rt, const cfn_stack *stack,
 }
 
 /* Under `pinned`, the stack is the AMI source of truth; config drift warns. */
-static void ami_drift(instance_runtime *rt, const cfn_stack *stack,
+static void ami_drift(instance_runtime *rt, const libaws_cfn_stack *stack,
                       status_report *report) {
     struct {
         const char *arch;
@@ -809,7 +809,7 @@ static void ami_drift(instance_runtime *rt, const cfn_stack *stack,
         if (checks[i].configured[0] == '\0') {
             continue;
         }
-        stack_ami = cfn_stack_parameter(stack, checks[i].parameter);
+        stack_ami = libaws_cfn_stack_parameter(stack, checks[i].parameter);
         if (stack_ami == NULL || stack_ami[0] == '\0' ||
             strcmp(checks[i].configured, stack_ami) == 0) {
             continue;
@@ -919,15 +919,15 @@ static int nonce_is_recent(instance_runtime *rt, const char *nonce) {
  * Independent of DDNS; this detects concurrent operator machines.
  */
 static void check_multi_writer(instance_runtime *rt,
-                               const ec2_instance_list *instances,
+                               const libaws_ec2_instance_list *instances,
                                status_report *report) {
     char nonces[STATUS_MAX_BINDINGS][STATE_NONCE_MAX];
     size_t nonce_count = 0;
     size_t recent = 0;
 
     for (size_t i = 0; i < instances->count; i++) {
-        const ec2_instance *instance = &instances->items[i];
-        const char *nonce = ec2_instance_tag(instance,
+        const libaws_ec2_instance *instance = &instances->items[i];
+        const char *nonce = libaws_ec2_instance_tag(instance,
                                              "stackctl:launch-nonce");
         int seen = 0;
 
@@ -1023,8 +1023,8 @@ static void check_prerequisites(instance_runtime *rt,
     }
 }
 
-static void json_report(instance_runtime *rt, const cfn_stack *stack,
-                        const ec2_instance_list *instances,
+static void json_report(instance_runtime *rt, const libaws_cfn_stack *stack,
+                        const libaws_ec2_instance_list *instances,
                         const char *record_ip, int record_present,
                         const status_report *report) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -1065,7 +1065,7 @@ static void json_report(instance_runtime *rt, const cfn_stack *stack,
 
         yyjson_mut_obj_add_str(doc, node, "name", stack->stack_name);
         yyjson_mut_obj_add_str(doc, node, "status",
-                               cfn_stack_status_string(stack->status));
+                               libaws_cfn_stack_status_string(stack->status));
         {
             yyjson_mut_val *params = yyjson_mut_obj(doc);
             yyjson_mut_val *tags = yyjson_mut_obj(doc);
@@ -1091,8 +1091,8 @@ static void json_report(instance_runtime *rt, const cfn_stack *stack,
         yyjson_mut_val *arr = yyjson_mut_arr(doc);
 
         for (size_t i = 0; i < instances->count; i++) {
-            const ec2_instance *item = &instances->items[i];
-            const char *nonce = ec2_instance_tag(item, "stackctl:launch-nonce");
+            const libaws_ec2_instance *item = &instances->items[i];
+            const char *nonce = libaws_ec2_instance_tag(item, "stackctl:launch-nonce");
             yyjson_mut_val *node = yyjson_mut_obj(doc);
 
             yyjson_mut_obj_add_str(doc, node, "id", item->instance_id);
@@ -1128,10 +1128,10 @@ static void json_report(instance_runtime *rt, const cfn_stack *stack,
     {
         yyjson_mut_val *node = yyjson_mut_obj(doc);
         const char *tag = stack != NULL
-                              ? cfn_stack_tag(stack, "stackctl:release-tag")
+                              ? libaws_cfn_stack_tag(stack, "stackctl:release-tag")
                               : NULL;
         const char *sha = stack != NULL
-                              ? cfn_stack_tag(stack, "stackctl:release-sha")
+                              ? libaws_cfn_stack_tag(stack, "stackctl:release-sha")
                               : NULL;
 
         yyjson_mut_obj_add_str(doc, node, "tag", tag != NULL ? tag : "");
@@ -1213,8 +1213,8 @@ static void json_report(instance_runtime *rt, const cfn_stack *stack,
     yyjson_mut_doc_free(doc);
 }
 
-static void text_report(instance_runtime *rt, const cfn_stack *stack,
-                        const ec2_instance_list *instances,
+static void text_report(instance_runtime *rt, const libaws_cfn_stack *stack,
+                        const libaws_ec2_instance_list *instances,
                         const char *record_ip, int record_present,
                         const status_report *report) {
     instance_out(rt, "project: %s  region: %s  version: %s\n",
@@ -1229,7 +1229,7 @@ static void text_report(instance_runtime *rt, const cfn_stack *stack,
     }
     if (stack != NULL) {
         instance_out(rt, "stack: %s %s\n", stack->stack_name,
-                     cfn_stack_status_string(stack->status));
+                     libaws_cfn_stack_status_string(stack->status));
         for (size_t i = 0; i < stack->parameter_count; i++) {
             instance_out(rt, "stack-parameter: %s=%s\n",
                          stack->parameters[i].key,
@@ -1240,8 +1240,8 @@ static void text_report(instance_runtime *rt, const cfn_stack *stack,
                          stack->tags[i].value);
         }
         instance_out(rt, "release: %s\n",
-                     cfn_stack_tag(stack, "stackctl:release-tag") != NULL
-                         ? cfn_stack_tag(stack, "stackctl:release-tag")
+                     libaws_cfn_stack_tag(stack, "stackctl:release-tag") != NULL
+                         ? libaws_cfn_stack_tag(stack, "stackctl:release-tag")
                          : "(none)");
         if (report->latest_release[0] != '\0') {
             instance_out(rt, "release-latest: %s%s\n",
@@ -1293,9 +1293,9 @@ static void ddns_read_hint(instance_runtime *rt) {
 
 int status_execute(instance_runtime *rt, const status_options *opts) {
     status_report report;
-    cfn_stack_list stacks;
-    ec2_instance_list instances;
-    const cfn_stack *stack = NULL;
+    libaws_cfn_stack_list stacks;
+    libaws_ec2_instance_list instances;
+    const libaws_cfn_stack *stack = NULL;
     char record_ip[64] = {0};
     int record_present = 0;
     int fatal = 0;
@@ -1322,19 +1322,19 @@ int status_execute(instance_runtime *rt, const status_options *opts) {
     load_bindings(rt, &report);
 
     /* Infra stack (absent is not an error). */
-    if (rt->svc.cfn_describe_stacks == NULL) {
+    if (rt->svc.libaws_cfn_describe_stacks == NULL) {
         return instance_fail(rt, CLI_EXIT_USAGE, "CloudFormation unavailable");
     }
     {
         char stack_name[INST_PROJECT_MAX + 16];
 
         snprintf(stack_name, sizeof stack_name, "%s-infra", rt->cfg.project);
-        rc = rt->svc.cfn_describe_stacks(rt->svc.cfn, rt->cfg.region,
+        rc = rt->svc.libaws_cfn_describe_stacks(rt->svc.cfn, rt->cfg.region,
                                          stack_name, &stacks);
         if (rc == ENOENT) {
             stacks.count = 0;
         } else if (rc != 0) {
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_AWS,
                                  "cannot describe the infra stack");
         }
@@ -1345,60 +1345,60 @@ int status_execute(instance_runtime *rt, const status_options *opts) {
 
     rc = ami_preflight(rt, stack, &report);
     if (rc != CLI_EXIT_OK) {
-        cfn_stack_list_free(&stacks);
+        libaws_cfn_stack_list_free(&stacks);
         return rc;
     }
 
-    if (rt->svc.ec2_describe_instances == NULL) {
-        cfn_stack_list_free(&stacks);
+    if (rt->svc.libaws_ec2_describe_instances == NULL) {
+        libaws_cfn_stack_list_free(&stacks);
         return instance_fail(rt, CLI_EXIT_USAGE, "EC2 unavailable");
     }
     {
         const char *const project_values[] = {rt->cfg.project};
-        ec2_filter filter = {"tag:Project", project_values, 1};
+        libaws_ec2_filter filter = {"tag:Project", project_values, 1};
 
-        rc = rt->svc.ec2_describe_instances(rt->svc.ec2, &filter, 1,
+        rc = rt->svc.libaws_ec2_describe_instances(rt->svc.ec2, &filter, 1,
                                             &instances);
         if (rc != 0) {
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_AWS,
                                  "cannot describe project instances");
         }
     }
 
     if (instance_ddns_configured(rt)) {
-        ssm_parameter parameter;
+        libaws_ssm_parameter parameter;
         char name[INST_SSM_PARAM_MAX];
         bool parked = false;
 
         snprintf(name, sizeof name, "/%s/ddns/password", rt->cfg.project);
         memset(&parameter, 0, sizeof parameter);
-        rc = rt->svc.ssm_get_parameter(rt->svc.ssm, name, 0, &parameter);
-        ssm_parameter_free(&parameter);
+        rc = rt->svc.libaws_ssm_get_parameter(rt->svc.ssm, name, 0, &parameter);
+        libaws_ssm_parameter_free(&parameter);
         if (rc == ENOENT) {
-            ec2_instance_list_free(&instances);
-            cfn_stack_list_free(&stacks);
+            libaws_ec2_instance_list_free(&instances);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_USAGE,
                                  "DDNS SSM parameter %s is missing", name);
         }
         if (rc != 0) {
-            ec2_instance_list_free(&instances);
-            cfn_stack_list_free(&stacks);
+            libaws_ec2_instance_list_free(&instances);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_AWS,
                                  "cannot read the DDNS SSM parameter");
         }
         rc = rt->svc.dns_a_record(rt->cfg.ddns_domain, rt->cfg.ddns_host,
                                   record_ip, &parked);
         if (rc == ENOENT) {
-            ec2_instance_list_free(&instances);
-            cfn_stack_list_free(&stacks);
+            libaws_ec2_instance_list_free(&instances);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_USAGE,
                                  "DDNS A record %s.%s is missing",
                                  rt->cfg.ddns_host, rt->cfg.ddns_domain);
         }
         if (rc != 0) {
-            ec2_instance_list_free(&instances);
-            cfn_stack_list_free(&stacks);
+            libaws_ec2_instance_list_free(&instances);
+            libaws_cfn_stack_list_free(&stacks);
             (void)instance_fail(rt, CLI_EXIT_AWS,
                                 "cannot read the DDNS A record");
             ddns_read_hint(rt);
@@ -1426,7 +1426,7 @@ int status_execute(instance_runtime *rt, const status_options *opts) {
 
     /* Orphan detection: a launch nonce with no completed launch record. */
     for (size_t i = 0; i < instances.count; i++) {
-        const char *nonce = ec2_instance_tag(&instances.items[i],
+        const char *nonce = libaws_ec2_instance_tag(&instances.items[i],
                                              "stackctl:launch-nonce");
 
         if (nonce != NULL && nonce[0] != '\0' &&
@@ -1464,8 +1464,8 @@ int status_execute(instance_runtime *rt, const status_options *opts) {
         text_report(rt, stack, &instances, record_ip, record_present, &report);
     }
 
-    ec2_instance_list_free(&instances);
-    cfn_stack_list_free(&stacks);
+    libaws_ec2_instance_list_free(&instances);
+    libaws_cfn_stack_list_free(&stacks);
     return CLI_EXIT_OK;
 }
 

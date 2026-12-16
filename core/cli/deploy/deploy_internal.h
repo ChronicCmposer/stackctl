@@ -17,10 +17,10 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#include "cfn.h"
+#include "libaws/cfn.h"
 #include "cli.h"
 #include "deploy.h"
-#include "core/s3/s3.h"
+#include "libaws/s3.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -84,38 +84,38 @@ typedef struct deploy_ops {
     int (*prune_releases)(void *ud, const char *bucket, const char *pinned_tag,
                           const char *previous_tag, const char *just_uploaded);
 
-    int (*aws_init)(void *ud, const char *profile, aws_ctx **out);
-    void (*aws_free)(void *ud, aws_ctx *aws);
+    int (*aws_init)(void *ud, const char *profile, libaws_ctx **out);
+    void (*aws_free)(void *ud, libaws_ctx *aws);
     /* Verify the caller is the project IAM user (F3). Optional: when NULL the
      * guard is skipped (tests that do not exercise it). */
-    int (*assert_identity)(void *ud, aws_ctx *aws, const char *project);
-    int (*cfn_create)(void *ud, aws_ctx *aws, cfn_client **out);
-    void (*cfn_destroy)(void *ud, cfn_client *client);
-    int (*describe_stacks)(void *ud, cfn_client *client, const char *region,
-                           const char *stack_name, cfn_stack_list *out);
-    void (*stack_list_free)(void *ud, cfn_stack_list *list);
-    int (*create_change_set)(void *ud, cfn_client *client, const char *region,
-                             const cfn_change_set_spec *spec,
-                             cfn_change_set_result *out);
-    int (*wait_change_set)(void *ud, cfn_client *client, const char *region,
+    int (*assert_identity)(void *ud, libaws_ctx *aws, const char *project);
+    int (*cfn_create)(void *ud, libaws_ctx *aws, libaws_cfn_client **out);
+    void (*cfn_destroy)(void *ud, libaws_cfn_client *client);
+    int (*describe_stacks)(void *ud, libaws_cfn_client *client, const char *region,
+                           const char *stack_name, libaws_cfn_stack_list *out);
+    void (*stack_list_free)(void *ud, libaws_cfn_stack_list *list);
+    int (*create_change_set)(void *ud, libaws_cfn_client *client, const char *region,
+                             const libaws_cfn_change_set_spec *spec,
+                             libaws_cfn_change_set_result *out);
+    int (*wait_change_set)(void *ud, libaws_cfn_client *client, const char *region,
                            const char *stack_name, const char *change_set_name,
                            int attempts, int interval_sec, int *timed_out,
                            int *no_changes);
-    int (*describe_change_set)(void *ud, cfn_client *client, const char *region,
+    int (*describe_change_set)(void *ud, libaws_cfn_client *client, const char *region,
                                const char *stack_name,
                                const char *change_set_name,
-                               cfn_change_set *out);
-    void (*change_set_free)(void *ud, cfn_change_set *change_set);
-    int (*execute_change_set)(void *ud, cfn_client *client, const char *region,
+                               libaws_cfn_change_set *out);
+    void (*change_set_free)(void *ud, libaws_cfn_change_set *change_set);
+    int (*execute_change_set)(void *ud, libaws_cfn_client *client, const char *region,
                               const char *stack_name,
                               const char *change_set_name);
-    int (*delete_change_set)(void *ud, cfn_client *client, const char *region,
+    int (*delete_change_set)(void *ud, libaws_cfn_client *client, const char *region,
                              const char *stack_name,
                              const char *change_set_name);
-    int (*wait_stack)(void *ud, cfn_client *client, const char *region,
-                      const char *stack_name, cfn_wait_operation operation,
+    int (*wait_stack)(void *ud, libaws_cfn_client *client, const char *region,
+                      const char *stack_name, libaws_cfn_wait_operation operation,
                       int attempts, int interval_sec, int *timed_out);
-    int (*delete_stack)(void *ud, cfn_client *client, const char *region,
+    int (*delete_stack)(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack_name);
     /* Optional: read the canonical template body from the checkout. NULL => "". */
     int (*read_template)(void *ud, const char *repo_root, char **body_out);
@@ -217,7 +217,7 @@ size_t deploy_ambiguous_tag_error(const char *tags_output, char *out,
  * single ListObjectsV2 page. Writes them comma-separated to `out` and returns
  * the count. Bounded to one page (S3 caps ListObjectsV2 at 1000 keys).
  */
-size_t deploy_collect_release_tags(const s3_object_list *listing, char *out,
+size_t deploy_collect_release_tags(const libaws_s3_object_list *listing, char *out,
                                    size_t cap);
 
 /* Format one manifest line: `<sha256>  <member>\n` (sha first, two spaces). */
@@ -234,8 +234,8 @@ int deploy_manifest_line(const char *sha, const char *member, char *out,
  * prefixed by a `parameter changes:` header. Prints nothing and returns 0 when
  * there are no differences.
  */
-size_t deploy_param_diff_write(FILE *out, const cfn_stack *current,
-                               const cfn_parameter *params,
+size_t deploy_param_diff_write(FILE *out, const libaws_cfn_stack *current,
+                               const libaws_cfn_parameter *params,
                                size_t param_count);
 
 /* Single-quote `in` for POSIX sh, escaping embedded single quotes. */
@@ -265,7 +265,7 @@ void deploy_set_ops_for_test(const deploy_ops *ops, void *ud);
 
 /* Test-only: the production aws_init seam, so tests can assert the signal
  * abort hook is installed on a real client. */
-int deploy_prod_aws_init_for_test(const char *profile, aws_ctx **out);
+int deploy_prod_aws_init_for_test(const char *profile, libaws_ctx **out);
 
 /* Test-only: the production git-provenance seam, so tests drive the real
  * tag scan and ambiguity diagnostic rather than an injected stub. */
@@ -311,7 +311,7 @@ int deploy_prod_preflight_publish_for_test(const char *repo_root,
 /* Test-only: drive the production publish path (partial-prefix wipe, sidecar +
  * object PUTs, manifest PUT) with an injected S3 client and diagnostics
  * stream. `paths` is a newline-separated list of local artifact paths. */
-int deploy_prod_publish_paths_for_test(s3_client *client, const char *bucket,
+int deploy_prod_publish_paths_for_test(libaws_s3_client *client, const char *bucket,
                                        const char *tag, const char *paths,
                                        FILE *err, char *sha_out, size_t cap);
 

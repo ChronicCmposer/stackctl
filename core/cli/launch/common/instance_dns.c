@@ -89,14 +89,14 @@ int instance_dns_verify(instance_runtime *rt, const char *expected_ip,
 
 int instance_ddns_password(instance_runtime *rt, char *out, size_t cap) {
     char name[INST_SSM_PARAM_MAX];
-    ssm_parameter parameter;
+    libaws_ssm_parameter parameter;
     int written;
     int rc;
 
     if (rt == NULL || out == NULL || rt->cfg.project[0] == '\0') {
         return EINVAL;
     }
-    if (rt->svc.ssm_get_parameter == NULL) {
+    if (rt->svc.libaws_ssm_get_parameter == NULL) {
         return ENOSYS;
     }
     written = snprintf(name, sizeof name, "/%s/ddns/password", rt->cfg.project);
@@ -104,19 +104,67 @@ int instance_ddns_password(instance_runtime *rt, char *out, size_t cap) {
         return ENAMETOOLONG;
     }
     memset(&parameter, 0, sizeof parameter);
-    rc = rt->svc.ssm_get_parameter(rt->svc.ssm, name, 1, &parameter);
+    rc = rt->svc.libaws_ssm_get_parameter(rt->svc.ssm, name, 1, &parameter);
     if (rc != 0) {
         return rc;
     }
     if (parameter.value == NULL || parameter.value[0] == '\0') {
-        ssm_parameter_free(&parameter);
+        libaws_ssm_parameter_free(&parameter);
         return ENOENT;
     }
     if (strlen(parameter.value) + 1 > cap) {
-        ssm_parameter_free(&parameter);
+        libaws_ssm_parameter_free(&parameter);
         return ENAMETOOLONG;
     }
     memcpy(out, parameter.value, strlen(parameter.value) + 1);
-    ssm_parameter_free(&parameter);
+    libaws_ssm_parameter_free(&parameter);
+    return 0;
+}
+
+int instance_ddns_apply(instance_runtime *rt, const char *target_ip,
+                        bool *updated, instance_ddns_stage *stage) {
+    char password[INST_PATH_MAX] = {0};
+    bool did_update = false;
+    int rc;
+
+    if (stage != NULL) {
+        *stage = INSTANCE_DDNS_STAGE_SSM;
+    }
+    if (updated != NULL) {
+        *updated = false;
+    }
+    if (rt == NULL || target_ip == NULL || target_ip[0] == '\0' ||
+        !instance_ddns_configured(rt)) {
+        return EINVAL;
+    }
+
+    rc = instance_ddns_password(rt, password, sizeof password);
+    if (rc != 0) {
+        memset(password, 0, sizeof password);
+        return rc;
+    }
+
+    if (stage != NULL) {
+        *stage = INSTANCE_DDNS_STAGE_UPDATE;
+    }
+    rc = instance_ddns_set(rt, password, target_ip, &did_update);
+    memset(password, 0, sizeof password);
+    if (rc != 0 || !did_update) {
+        return rc != 0 ? rc : EIO;
+    }
+    if (updated != NULL) {
+        *updated = true;
+    }
+
+    if (stage != NULL) {
+        *stage = INSTANCE_DDNS_STAGE_VERIFY;
+    }
+    rc = instance_dns_verify(rt, target_ip, rt->dns_attempts, rt->dns_interval);
+    if (rc != 0) {
+        return rc;
+    }
+    if (stage != NULL) {
+        *stage = 0;
+    }
     return 0;
 }

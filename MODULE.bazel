@@ -47,6 +47,15 @@ register_toolchains(
     "@zig_sdk//libc_aware/toolchain:linux_arm64_musl",
 )
 
+
+# --- libaws (per-consumer pinned module extension) -------------------------
+# stackctl consumes the published-format libaws source artifact via its own
+# pin/extension and passes its existing @curl and @yyjson targets into the
+# macro. There is no bazel_dep on libaws.
+libaws = use_extension("//third_party/libaws:libaws-module-extension.bzl", "libaws")
+libaws.archive(name = "libaws", pin = "//third_party/libaws:pin.json")
+use_repo(libaws, "libaws")
+
 # --- vendored C dependencies ----------------------------------------------
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 

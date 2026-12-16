@@ -4,7 +4,7 @@
  * The public entry point is `cli_cmd_refresh_ami` (see refresh_ami.h). The verb
  * body lives in refresh_ami_run() so unit tests can inject:
  *
- *   - a parameter resolver (production: core/aws + core/ssm; tests: a fake),
+ *   - a parameter resolver (production: libaws SSM; tests: a fake),
  *   - the config directory and output streams,
  *   - the file reader/writer (production: realpath + same-directory rename;
  *     tests may use the real implementation against temp files).
@@ -19,7 +19,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#include "aws.h"
+#include "libaws/aws.h"
 #include "cli.h"
 #include "refresh_ami.h"
 
@@ -71,7 +71,7 @@ void refresh_ami_set_ops_for_test(const refresh_ami_ops *ops, void *ud);
 
 /* Test-only: the production aws_init seam, so tests can assert the signal
  * abort hook is installed on a real client. */
-int refresh_ami_prod_aws_init_for_test(const char *profile, aws_ctx **out);
+int refresh_ami_prod_aws_init_for_test(const char *profile, libaws_ctx **out);
 
 /* Test-only seam: override file operations. */
 void refresh_ami_set_file_ops_for_test(const refresh_ami_file_ops *ops,

@@ -9,6 +9,7 @@
  */
 
 #include "refresh_ami_internal.h"
+#include "stackctl_aws.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -20,8 +21,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "aws.h"
-#include "ssm.h"
+#include "libaws/aws.h"
+#include "libaws/ssm.h"
 #include "yyjson.h"
 
 /* ------------------------------------------------------------------------- */
@@ -348,27 +349,27 @@ static int replace_key_line(const char *text, const char *key,
 /* Production SSM resolver                                                   */
 /* ------------------------------------------------------------------------- */
 
-static int production_aws_init(const char *profile, aws_ctx **out) {
+static int production_aws_init(const char *profile, libaws_ctx **out) {
     int rc;
 
-    rc = aws_init(out, profile);
+    rc = stackctl_aws_init(out, profile);
     if (rc != 0) {
         return rc;
     }
-    aws_set_abort_hook(*out, cli_abort_check, NULL);
+    libaws_set_abort_hook(*out, cli_abort_check, NULL);
     return 0;
 }
 
 /* Test-only entry point for the production init seam. */
-int refresh_ami_prod_aws_init_for_test(const char *profile, aws_ctx **out) {
+int refresh_ami_prod_aws_init_for_test(const char *profile, libaws_ctx **out) {
     return production_aws_init(profile, out);
 }
 
 static int production_resolve(void *ud, const char *profile, const char *region,
                               const char *name, char **value_out) {
-    aws_ctx *aws = NULL;
-    ssm_client *client = NULL;
-    ssm_parameter parameter = {0};
+    libaws_ctx *aws = NULL;
+    libaws_ssm_client *client = NULL;
+    libaws_ssm_parameter parameter = {0};
     int rc;
 
     (void)ud;
@@ -376,26 +377,26 @@ static int production_resolve(void *ud, const char *profile, const char *region,
     if (rc != 0) {
         return rc;
     }
-    rc = ssm_client_init(&client, aws, region);
+    rc = libaws_ssm_client_init(&client, aws, region);
     if (rc != 0) {
-        aws_free(aws);
+        libaws_ctx_destroy(aws);
         return rc;
     }
-    rc = ssm_get_parameter(client, name, 0, &parameter);
+    rc = libaws_ssm_get_parameter(client, name, 0, &parameter);
     if (rc == 0) {
         *value_out = parameter.value != NULL ? strdup(parameter.value) : NULL;
         if (*value_out == NULL) {
             rc = ENOMEM;
         }
     }
-    ssm_parameter_free(&parameter);
-    ssm_client_free(client);
-    aws_free(aws);
+    libaws_ssm_parameter_free(&parameter);
+    libaws_ssm_client_free(client);
+    libaws_ctx_destroy(aws);
     return rc;
 }
 
 static int production_assert_identity(void *ud, const char *profile) {
-    aws_ctx *aws = NULL;
+    libaws_ctx *aws = NULL;
     int rc;
 
     (void)ud;
@@ -404,7 +405,7 @@ static int production_assert_identity(void *ud, const char *profile) {
         return CLI_EXIT_AWS;
     }
     rc = cli_assert_operator_identity(aws, profile);
-    aws_free(aws);
+    libaws_ctx_destroy(aws);
     return rc;
 }
 

@@ -17,10 +17,9 @@ cc_library(
     linkstatic = True,
     visibility = ["//visibility:public"],
     deps = [
-        "//core/cfn",
+        "//third_party/libaws",
         "//core/cli/common:cli",
         "//core/cli/launch/common:instance_common",
-        "//core/ec2",
         "//core/logs",
         "//core/state",
         "@yyjson",
@@ -46,8 +45,7 @@ cc_test(
     linkstatic = True,
     deps = [
         ":logs",
-        "//core/cfn",
-        "//core/ec2",
+        "//third_party/libaws",
         "//core/logs",
         "//core/state",
         "@yyjson",

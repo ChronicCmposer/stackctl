@@ -28,6 +28,7 @@ cc_library(
         "//core/cli/logs",
         "//core/cli/provision",
         "//core/cli/refresh_ami",
+        "//core/cli/reset_ddns",
         "//core/cli/startstop",
         "//core/cli/status",
         "//core/cli/terminate",

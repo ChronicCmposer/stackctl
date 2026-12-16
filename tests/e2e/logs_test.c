@@ -23,7 +23,7 @@
 
 #include "core/cli/launch/common/instance.h"
 #include "core/cli/terminate/terminate_internal.h"
-#include "core/crypto/crypto.h"
+#include "libaws/crypto.h"
 #include "core/logs/logs.h"
 #include "core/state/state.h"
 
@@ -82,7 +82,7 @@ static int call_index(const char *name) {
 /* ------------------------------------------------------------------------- */
 
 typedef struct world {
-    ec2_instance instances[8];
+    libaws_ec2_instance instances[8];
     size_t instance_count;
     int terminate_calls;
     int terminated_count;
@@ -95,9 +95,9 @@ static void world_reset(void) {
     memset(&W, 0, sizeof W);
 }
 
-static ec2_instance *world_add(const char *id, const char *state,
+static libaws_ec2_instance *world_add(const char *id, const char *state,
                                const char *ip) {
-    ec2_instance *item = &W.instances[W.instance_count++];
+    libaws_ec2_instance *item = &W.instances[W.instance_count++];
 
     memset(item, 0, sizeof *item);
     snprintf(item->instance_id, sizeof item->instance_id, "%s", id);
@@ -109,7 +109,7 @@ static ec2_instance *world_add(const char *id, const char *state,
     return item;
 }
 
-static ec2_instance *world_find(const char *id) {
+static libaws_ec2_instance *world_find(const char *id) {
     for (size_t i = 0; i < W.instance_count; i++) {
         if (strcmp(W.instances[i].instance_id, id) == 0) {
             return &W.instances[i];
@@ -118,8 +118,8 @@ static ec2_instance *world_find(const char *id) {
     return NULL;
 }
 
-static int fake_describe_instances(ec2_client *client, const ec2_filter *filters,
-                                   size_t filter_count, ec2_instance_list *out) {
+static int fake_describe_instances(libaws_ec2_client *client, const libaws_ec2_filter *filters,
+                                   size_t filter_count, libaws_ec2_instance_list *out) {
     (void)client;
     (void)filters;
     (void)filter_count;
@@ -127,22 +127,23 @@ static int fake_describe_instances(ec2_client *client, const ec2_filter *filters
     if (W.instance_count == 0) {
         return 0;
     }
-    out->items = calloc(W.instance_count, sizeof(ec2_instance));
+    out->items = calloc(W.instance_count, sizeof(libaws_ec2_instance));
     if (out->items == NULL) {
         return ENOMEM;
     }
-    memcpy(out->items, W.instances, W.instance_count * sizeof(ec2_instance));
+    memcpy(out->items, W.instances, W.instance_count * sizeof(libaws_ec2_instance));
     out->count = W.instance_count;
     return 0;
 }
 
-static int fake_terminate(ec2_client *client, const char *const *ids,
-                          size_t id_count, ec2_terminate_result *out) {
+static int fake_terminate(libaws_ec2_client *client, const char *const *ids,
+                          size_t id_count, int dry_run, libaws_ec2_terminate_result *out) {
     (void)client;
+    (void)dry_run;
     log_call("terminate_instances");
     W.terminate_calls++;
     memset(out, 0, sizeof *out);
-    out->items = calloc(id_count, sizeof(ec2_terminate_entry));
+    out->items = calloc(id_count, sizeof(libaws_ec2_terminate_entry));
     if (out->items == NULL) {
         return ENOMEM;
     }
@@ -152,7 +153,7 @@ static int fake_terminate(ec2_client *client, const char *const *ids,
         snprintf(out->items[i].instance_id, sizeof out->items[i].instance_id,
                  "%s", ids[i]);
         snprintf(W.terminated[i], sizeof W.terminated[i], "%s", ids[i]);
-        ec2_instance *item = world_find(ids[i]);
+        libaws_ec2_instance *item = world_find(ids[i]);
         if (item != NULL) {
             snprintf(item->state, sizeof item->state, "%s", "shutting-down");
         }
@@ -160,7 +161,7 @@ static int fake_terminate(ec2_client *client, const char *const *ids,
     return 0;
 }
 
-static int fake_wait_terminated(ec2_client *client, const char *const *ids,
+static int fake_wait_terminated(libaws_ec2_client *client, const char *const *ids,
                                 size_t id_count, int attempts, int interval,
                                 int *timed_out) {
     (void)client;
@@ -169,7 +170,7 @@ static int fake_wait_terminated(ec2_client *client, const char *const *ids,
     (void)interval;
     *timed_out = 0;
     for (size_t i = 0; i < id_count; i++) {
-        ec2_instance *item = world_find(ids[i]);
+        libaws_ec2_instance *item = world_find(ids[i]);
         if (item != NULL) {
             snprintf(item->state, sizeof item->state, "%s", "terminated");
         }
@@ -178,20 +179,20 @@ static int fake_wait_terminated(ec2_client *client, const char *const *ids,
     return 0;
 }
 
-static int fake_describe_stacks(cfn_client *client, const char *region,
-                                const char *name, cfn_stack_list *out) {
+static int fake_describe_stacks(libaws_cfn_client *client, const char *region,
+                                const char *name, libaws_cfn_stack_list *out) {
     (void)client;
     (void)region;
     (void)name;
     memset(out, 0, sizeof *out);
-    out->items = calloc(1, sizeof(cfn_stack));
+    out->items = calloc(1, sizeof(libaws_cfn_stack));
     if (out->items == NULL) {
         return ENOMEM;
     }
     out->count = 1;
-    out->items[0].outputs = calloc(1, sizeof(cfn_output));
+    out->items[0].outputs = calloc(1, sizeof(libaws_cfn_output));
     if (out->items[0].outputs == NULL) {
-        cfn_stack_list_free(out);
+        libaws_cfn_stack_list_free(out);
         return ENOMEM;
     }
     out->items[0].output_count = 1;
@@ -202,7 +203,7 @@ static int fake_describe_stacks(cfn_client *client, const char *region,
     return 0;
 }
 
-static int fake_identity(aws_ctx *ctx, char **account, char **arn,
+static int fake_identity(libaws_ctx *ctx, char **account, char **arn,
                          char **user_id) {
     (void)ctx;
     if (account != NULL) {
@@ -290,9 +291,9 @@ static int local_artifacts_present(void) {
     return found;
 }
 
-static int fake_put(s3_client *client, const char *bucket, const char *key,
+static int fake_put(libaws_s3_client *client, const char *bucket, const char *key,
                     const void *data, size_t len, const char *ctype,
-                    char etag_out[S3_ETAG_MAX]) {
+                    char etag_out[LIBAWS_S3_ETAG_MAX]) {
     (void)client;
     (void)bucket;
     (void)data;
@@ -343,7 +344,7 @@ static void record_request(const logs_request *req) {
 
 /* Pure recorder: no real collector, used to assert ordering and exit mapping. */
 static int recording_logs_collect(const logs_request *req,
-                                  logs_ssh_capture_fn capture, s3_client *s3,
+                                  logs_ssh_capture_fn capture, libaws_s3_client *s3,
                                   logs_put_fn put, logs_result *out) {
     (void)capture;
     (void)s3;
@@ -364,14 +365,14 @@ static int recording_logs_collect(const logs_request *req,
 /* Bridge: terminate supplies NULL capture/put, so substitute the fakes and run
  * the real collector over the real state store. */
 static int bridge_logs_collect(const logs_request *req,
-                               logs_ssh_capture_fn capture, s3_client *s3,
+                               logs_ssh_capture_fn capture, libaws_s3_client *s3,
                                logs_put_fn put, logs_result *out) {
     (void)capture;
     (void)s3;
     (void)put;
     record_request(req);
     memset(&g_last_result, 0, sizeof g_last_result);
-    int rc = logs_collect(req, fake_capture, (s3_client *)0x1, fake_put,
+    int rc = logs_collect(req, fake_capture, (libaws_s3_client *)0x1, fake_put,
                           &g_last_result);
     if (out != NULL) {
         *out = g_last_result;
@@ -489,11 +490,11 @@ static void config_init(instance_config *cfg, const fixture *fx) {
 
 static void services_init(instance_services *svc) {
     memset(svc, 0, sizeof *svc);
-    svc->ec2_describe_instances = fake_describe_instances;
-    svc->ec2_terminate_instances = fake_terminate;
-    svc->ec2_wait_terminated = fake_wait_terminated;
-    svc->cfn_describe_stacks = fake_describe_stacks;
-    svc->iam_get_caller_identity = fake_identity;
+    svc->libaws_ec2_describe_instances = fake_describe_instances;
+    svc->libaws_ec2_terminate_instances = fake_terminate;
+    svc->libaws_ec2_wait_terminated = fake_wait_terminated;
+    svc->libaws_cfn_describe_stacks = fake_describe_stacks;
+    svc->libaws_iam_get_caller_identity = fake_identity;
 }
 
 static void runtime_init(instance_runtime *rt, const instance_config *cfg,
@@ -582,7 +583,7 @@ static char *read_file_alloc(const char *path, size_t *len_out) {
 static void sha256_hex(const void *data, size_t len, char out[65]) {
     uint8_t digest[32];
 
-    crypto_sha256(data, len, digest);
+    libaws_crypto_sha256(data, len, digest);
     for (size_t i = 0; i < 32; i++) {
         snprintf(out + i * 2, 3, "%02x", digest[i]);
     }
@@ -797,7 +798,7 @@ static void scenario_put_failure_local_only(fixture *fx) {
     req.ssh_port = 22;
     req.deadline_sec = 5;
 
-    int rc = logs_collect(&req, fake_capture, (s3_client *)0x1, fake_put, &out);
+    int rc = logs_collect(&req, fake_capture, (libaws_s3_client *)0x1, fake_put, &out);
     CHECK(rc == 0, "PUT failure still returns a completed attempt");
     CHECK(out.status == LOGS_STATUS_LOCAL_ONLY, "PUT failure is LOCAL_ONLY");
     CHECK(out.s3_uri[0] == '\0', "LOCAL_ONLY carries no S3 URI");

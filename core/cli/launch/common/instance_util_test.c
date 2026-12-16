@@ -8,9 +8,9 @@
 
 #include "instance.h"
 
-#include "aws_internal.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -349,8 +349,8 @@ static void test_misc(void) {
     char fqdn[128];
     char token[65];
     char nonce[33];
-    ec2_instance_list list;
-    ec2_instance items[2];
+    libaws_ec2_instance_list list;
+    libaws_ec2_instance items[2];
 
     CHECK(instance_state_active("running"), "running is active");
     CHECK(instance_state_active("stopped"), "stopped is active");
@@ -450,6 +450,14 @@ static char *make_credentials_home(void) {
     return home;
 }
 
+
+static int abort_wait_probe(libaws_ctx *ctx, void *ud, int *done) {
+    (void)ctx;
+    (void)ud;
+    *done = 1;
+    return 0;
+}
+
 static void test_services_install_abort_hook(void) {
     char *home = make_credentials_home();
     const char *saved_home = getenv("HOME");
@@ -462,10 +470,19 @@ static void test_services_install_abort_hook(void) {
     CHECK(rc == 0, "production services open");
     if (rc == 0) {
         CHECK(svc.aws != NULL, "production services expose a client");
-        CHECK(svc.aws != NULL && svc.aws->abort_fn == cli_abort_check,
-              "production services install the CLI abort hook");
-        CHECK(svc.aws != NULL && svc.aws->abort_ud == NULL,
-              "abort hook has no user data");
+        {
+            int timed_out = 0;
+            cli_signal_test_reset();
+            cli_signal_test_fire(2);
+            CHECK(libaws_wait(svc.aws, abort_wait_probe, NULL, 1, 0,
+                              &timed_out) == EINTR,
+                  "production client honors the CLI abort hook");
+            cli_signal_test_reset();
+            timed_out = 0;
+            CHECK(libaws_wait(svc.aws, abort_wait_probe, NULL, 1, 0,
+                              &timed_out) == 0 && timed_out == 0,
+                  "production client waits normally without a signal");
+        }
         instance_services_close(&svc);
     }
     if (saved != NULL) {

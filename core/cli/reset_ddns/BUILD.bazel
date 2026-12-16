@@ -1,0 +1,43 @@
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+# `stackctl reset-ddns` — set the configured DDNS A record to an explicit
+# IPv4 target (default 0.0.0.0) and verify it authoritatively.
+cc_library(
+    name = "reset_ddns",
+    srcs = ["reset_ddns.c"],
+    hdrs = [
+        "reset_ddns.h",
+        "reset_ddns_internal.h",
+    ],
+    copts = [
+        "-std=gnu23",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    features = ["-supports_dynamic_linker"],
+    includes = ["."],
+    linkstatic = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//third_party/libaws",
+        "//core/cli/common:cli",
+        "//core/cli/launch/common:instance_common",
+        "@yyjson",
+    ],
+)
+
+cc_test(
+    name = "reset_ddns_test",
+    srcs = ["reset_ddns_test.c"],
+    copts = [
+        "-std=gnu23",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    features = ["-supports_dynamic_linker"],
+    linkopts = ["-static"],
+    linkstatic = True,
+    deps = [":reset_ddns"],
+)

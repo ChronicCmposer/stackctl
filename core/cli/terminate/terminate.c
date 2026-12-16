@@ -53,7 +53,7 @@ static void sleep_seconds(int seconds) {
 
 /*
  * Poll the termination waiter one attempt at a time so each poll can be
- * announced on stderr. A single-attempt call is exactly one aws_wait poll, so
+ * announced on stderr. A single-attempt call is exactly one libaws_wait poll, so
  * the effective budget (polls x interval) and abort-check semantics are
  * unchanged. Returns 0 with *timed_out set, or a propagated waiter error.
  */
@@ -71,7 +71,7 @@ static int wait_terminated_with_progress(instance_runtime *rt,
                  count, TERMINATE_WAIT_BUDGET_SEC);
     for (int attempt = 0; attempt < attempts; attempt++) {
         int step_timed_out = 0;
-        int rc = rt->svc.ec2_wait_terminated(rt->svc.ec2, ids, count, 1, 0,
+        int rc = rt->svc.libaws_ec2_wait_terminated(rt->svc.ec2, ids, count, 1, 0,
                                              &step_timed_out);
 
         if (rc != 0) {
@@ -97,30 +97,29 @@ static int wait_terminated_with_progress(instance_runtime *rt,
 
 /* Read the DDNS password and park the record at 0.0.0.0, then verify it. */
 static int park_record(instance_runtime *rt) {
-    char password[INST_PATH_MAX];
+    instance_ddns_stage stage = 0;
     bool updated = false;
-    int rc;
 
     if (!instance_ddns_configured(rt)) {
         return CLI_EXIT_OK;
     }
-    rc = instance_ddns_password(rt, password, sizeof password);
-    if (rc != 0) {
+    if (instance_ddns_apply(rt, "0.0.0.0", &updated, &stage) == 0) {
+        return CLI_EXIT_OK;
+    }
+    switch (stage) {
+    case INSTANCE_DDNS_STAGE_SSM:
         return instance_fail(rt, CLI_EXIT_CLEANUP,
                              "cannot read the DDNS password to park the record");
-    }
-    rc = instance_ddns_set(rt, password, "0.0.0.0", &updated);
-    memset(password, 0, sizeof password);
-    if (rc != 0 || !updated) {
+    case INSTANCE_DDNS_STAGE_UPDATE:
+        return instance_fail(rt, CLI_EXIT_CLEANUP,
+                             "failed to park the DDNS record at 0.0.0.0");
+    case INSTANCE_DDNS_STAGE_VERIFY:
+        return instance_fail(rt, CLI_EXIT_CLEANUP,
+                             "DDNS record did not verify as parked at 0.0.0.0");
+    default:
         return instance_fail(rt, CLI_EXIT_CLEANUP,
                              "failed to park the DDNS record at 0.0.0.0");
     }
-    if (instance_dns_verify(rt, "0.0.0.0", rt->dns_attempts,
-                            rt->dns_interval) != 0) {
-        return instance_fail(rt, CLI_EXIT_CLEANUP,
-                             "DDNS record did not verify as parked at 0.0.0.0");
-    }
-    return CLI_EXIT_OK;
 }
 
 static void forget_bindings(instance_runtime *rt, const char *const *ids,
@@ -145,13 +144,13 @@ static void forget_bindings(instance_runtime *rt, const char *const *ids,
  */
 static int resolve_artifact_bucket(instance_runtime *rt, char *out,
                                    size_t cap) {
-    cfn_stack_list stacks;
+    libaws_cfn_stack_list stacks;
     char stack_name[INST_PROJECT_MAX + 16];
     const char *bucket;
     int rc;
 
     out[0] = '\0';
-    if (rt->svc.cfn_describe_stacks == NULL) {
+    if (rt->svc.libaws_cfn_describe_stacks == NULL) {
         return ENOENT;
     }
     if (snprintf(stack_name, sizeof stack_name, "%s-infra", rt->cfg.project) >=
@@ -159,19 +158,19 @@ static int resolve_artifact_bucket(instance_runtime *rt, char *out,
         return ENAMETOOLONG;
     }
     memset(&stacks, 0, sizeof stacks);
-    rc = rt->svc.cfn_describe_stacks(rt->svc.cfn, rt->cfg.region, stack_name,
+    rc = rt->svc.libaws_cfn_describe_stacks(rt->svc.cfn, rt->cfg.region, stack_name,
                                      &stacks);
     if (rc != 0 || stacks.count == 0) {
-        cfn_stack_list_free(&stacks);
+        libaws_cfn_stack_list_free(&stacks);
         return rc != 0 ? rc : ENOENT;
     }
-    bucket = cfn_stack_output(&stacks.items[0], "ArtifactBucketName");
+    bucket = libaws_cfn_stack_output(&stacks.items[0], "ArtifactBucketName");
     if (bucket == NULL || bucket[0] == '\0') {
-        cfn_stack_list_free(&stacks);
+        libaws_cfn_stack_list_free(&stacks);
         return ENOENT;
     }
     snprintf(out, cap, "%s", bucket);
-    cfn_stack_list_free(&stacks);
+    libaws_cfn_stack_list_free(&stacks);
     return 0;
 }
 
@@ -184,10 +183,10 @@ static int resolve_artifact_bucket(instance_runtime *rt, char *out,
  */
 static void collect_logs_before_terminate(instance_runtime *rt,
                                           const char *const *ids,
-                                          char ips[][EC2_IP_MAX],
+                                          char ips[][LIBAWS_EC2_IP_MAX],
                                           size_t id_count,
                                           int *collect_failed) {
-    char bucket[CFN_OUTPUT_VALUE_MAX];
+    char bucket[LIBAWS_CFN_OUTPUT_VALUE_MAX];
 
     if (id_count == 0 || rt->svc.logs_collect == NULL) {
         return;
@@ -264,12 +263,12 @@ static void emit_result(instance_runtime *rt, const char *const *ids,
 }
 
 int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
-    ec2_instance_list list;
-    char id_storage[64][EC2_INSTANCE_ID_MAX];
+    libaws_ec2_instance_list list;
+    char id_storage[64][LIBAWS_EC2_INSTANCE_ID_MAX];
     const char *ids[64];
     size_t id_count = 0;
-    char target_ip[EC2_IP_MAX] = {0};
-    char pair_ips[64][EC2_IP_MAX];
+    char target_ip[LIBAWS_EC2_IP_MAX] = {0};
+    char pair_ips[64][LIBAWS_EC2_IP_MAX];
     char record_ip[64] = {0};
     bool parked = false;
     int waiter_failed = 0;
@@ -288,19 +287,19 @@ int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
     if (rc != CLI_EXIT_OK) {
         return rc;
     }
-    if (rt->svc.ec2_describe_instances == NULL ||
-        rt->svc.ec2_terminate_instances == NULL ||
-        rt->svc.ec2_wait_terminated == NULL) {
+    if (rt->svc.libaws_ec2_describe_instances == NULL ||
+        rt->svc.libaws_ec2_terminate_instances == NULL ||
+        rt->svc.libaws_ec2_wait_terminated == NULL) {
         return instance_fail(rt, CLI_EXIT_USAGE, "EC2 services unavailable");
     }
 
     instance_err(rt, "stackctl: resolving project instances\n");
     {
         const char *const project_values[] = {rt->cfg.project};
-        ec2_filter filter = {"tag:Project", project_values, 1};
+        libaws_ec2_filter filter = {"tag:Project", project_values, 1};
 
         memset(&list, 0, sizeof list);
-        rc = rt->svc.ec2_describe_instances(rt->svc.ec2, &filter, 1, &list);
+        rc = rt->svc.libaws_ec2_describe_instances(rt->svc.ec2, &filter, 1, &list);
         if (rc != 0) {
             return instance_fail(rt, CLI_EXIT_AWS,
                                  "cannot describe project instances");
@@ -308,13 +307,13 @@ int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
     }
 
     if (opts->instance_id != NULL) {
-        const ec2_instance *target =
+        const libaws_ec2_instance *target =
             instance_find(&list, opts->instance_id);
 
         if (target == NULL ||
-            ec2_instance_tag(target, "Project") == NULL ||
-            strcmp(ec2_instance_tag(target, "Project"), rt->cfg.project) != 0) {
-            ec2_instance_list_free(&list);
+            libaws_ec2_instance_tag(target, "Project") == NULL ||
+            strcmp(libaws_ec2_instance_tag(target, "Project"), rt->cfg.project) != 0) {
+            libaws_ec2_instance_list_free(&list);
             return instance_fail(
                 rt, CLI_EXIT_USAGE,
                 "instance %s was not found or is not tagged Project=%s",
@@ -324,7 +323,7 @@ int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
             char target_state[64];
 
             snprintf(target_state, sizeof target_state, "%s", target->state);
-            ec2_instance_list_free(&list);
+            libaws_ec2_instance_list_free(&list);
             return instance_fail(
                 rt, CLI_EXIT_USAGE,
                 "instance %s is %s; there is nothing to terminate",
@@ -350,13 +349,13 @@ int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
             }
         }
     }
-    ec2_instance_list_free(&list);
+    libaws_ec2_instance_list_free(&list);
 
     collect_logs_before_terminate(rt, ids, pair_ips, id_count,
                                   &collect_failed);
 
     if (id_count > 0) {
-        ec2_terminate_result terminated;
+        libaws_ec2_terminate_result terminated;
         int timed_out = 0;
 
         instance_err(rt, "stackctl: terminating %zu instance(s):", id_count);
@@ -365,9 +364,9 @@ int terminate_execute(instance_runtime *rt, const terminate_options *opts) {
         }
         instance_err(rt, "\n");
         memset(&terminated, 0, sizeof terminated);
-        rc = rt->svc.ec2_terminate_instances(rt->svc.ec2, ids, id_count,
+        rc = rt->svc.libaws_ec2_terminate_instances(rt->svc.ec2, ids, id_count, 0,
                                              &terminated);
-        ec2_terminate_result_free(&terminated);
+        libaws_ec2_terminate_result_free(&terminated);
         if (rc != 0) {
             return instance_fail(rt, CLI_EXIT_AWS,
                                  "failed to terminate instances");

@@ -44,7 +44,7 @@ cc_library(
     linkstatic = True,
     visibility = ["//visibility:public"],
     deps = [
-        "//core/s3",
+        "//third_party/libaws",
         "//core/ssh",
         "@yyjson",
     ],

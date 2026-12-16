@@ -10,9 +10,9 @@
 #include "refresh_ami.h"
 #include "refresh_ami_internal.h"
 
-#include "aws_internal.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -774,11 +774,19 @@ static char *make_credentials_home(void) {
     return home;
 }
 
+
+static int abort_wait_probe(libaws_ctx *ctx, void *ud, int *done) {
+    (void)ctx;
+    (void)ud;
+    *done = 1;
+    return 0;
+}
+
 static void test_prod_aws_init_installs_abort_hook(void) {
     char *home = make_credentials_home();
     const char *saved_home = getenv("HOME");
     char *saved = saved_home != NULL ? strdup(saved_home) : NULL;
-    aws_ctx *aws = NULL;
+    libaws_ctx *aws = NULL;
     int rc;
 
     CHECK(setenv("HOME", home, 1) == 0, "HOME points at fake credentials");
@@ -786,12 +794,21 @@ static void test_prod_aws_init_installs_abort_hook(void) {
     CHECK(rc == 0, "production aws_init succeeds");
     if (rc == 0) {
         CHECK(aws != NULL, "production aws_init returns a client");
-        CHECK(aws != NULL && aws->abort_fn == cli_abort_check,
-              "production aws_init installs the CLI abort hook");
-        CHECK(aws != NULL && aws->abort_ud == NULL,
-              "abort hook has no user data");
+        {
+            int timed_out = 0;
+            cli_signal_test_reset();
+            cli_signal_test_fire(2);
+            CHECK(libaws_wait(aws, abort_wait_probe, NULL, 1, 0,
+                              &timed_out) == EINTR,
+                  "production client honors the CLI abort hook");
+            cli_signal_test_reset();
+            timed_out = 0;
+            CHECK(libaws_wait(aws, abort_wait_probe, NULL, 1, 0,
+                              &timed_out) == 0 && timed_out == 0,
+                  "production client waits normally without a signal");
+        }
     }
-    aws_free(aws);
+    libaws_ctx_destroy(aws);
     if (saved != NULL) {
         CHECK(setenv("HOME", saved, 1) == 0, "HOME restored");
         free(saved);

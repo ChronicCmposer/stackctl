@@ -24,7 +24,7 @@ static int failures;
 
 /* --- fakes --------------------------------------------------------------- */
 
-static ec2_instance fixtures[8];
+static libaws_ec2_instance fixtures[8];
 static size_t fixture_count;
 static int g_bound;
 static char g_key_line[512];
@@ -64,8 +64,8 @@ static int fake_tool_available(const char *name) {
 }
 static int g_describe_calls;
 
-static int fake_describe(ec2_client *client, const ec2_filter *filters,
-                         size_t filter_count, ec2_instance_list *out) {
+static int fake_describe(libaws_ec2_client *client, const libaws_ec2_filter *filters,
+                         size_t filter_count, libaws_ec2_instance_list *out) {
     (void)client;
     (void)filters;
     (void)filter_count;
@@ -73,16 +73,16 @@ static int fake_describe(ec2_client *client, const ec2_filter *filters,
     out->count = fixture_count;
     out->items = NULL;
     if (fixture_count > 0) {
-        out->items = calloc(fixture_count, sizeof(ec2_instance));
+        out->items = calloc(fixture_count, sizeof(libaws_ec2_instance));
         if (out->items == NULL) {
             return ENOMEM;
         }
-        memcpy(out->items, fixtures, fixture_count * sizeof(ec2_instance));
+        memcpy(out->items, fixtures, fixture_count * sizeof(libaws_ec2_instance));
     }
     return 0;
 }
 
-static int fake_console(ec2_client *client, const char *instance_id,
+static int fake_console(libaws_ec2_client *client, const char *instance_id,
                         char **output) {
     (void)client;
     (void)instance_id;
@@ -106,7 +106,7 @@ static int fake_keyscan(const char *ip, int port, char **line) {
     return *line != NULL ? 0 : ENOMEM;
 }
 
-static int fake_identity(aws_ctx *ctx, char **account, char **arn,
+static int fake_identity(libaws_ctx *ctx, char **account, char **arn,
                          char **user_id) {
     (void)ctx;
     if (account != NULL) {
@@ -183,7 +183,7 @@ static void reset_all(void) {
 }
 
 static void add_instance(const char *id, const char *state, const char *ip) {
-    ec2_instance *item = &fixtures[fixture_count++];
+    libaws_ec2_instance *item = &fixtures[fixture_count++];
 
     memset(item, 0, sizeof *item);
     snprintf(item->instance_id, sizeof item->instance_id, "%s", id);
@@ -212,13 +212,13 @@ static void make_runtime(instance_runtime *rt, instance_services *svc) {
     snprintf(cfg.operator_cidr, sizeof cfg.operator_cidr, "%s", "203.0.113.0/24");
 
     memset(svc, 0, sizeof *svc);
-    svc->ec2_describe_instances = fake_describe;
-    svc->ec2_get_console_output = fake_console;
+    svc->libaws_ec2_describe_instances = fake_describe;
+    svc->libaws_ec2_get_console_output = fake_console;
     svc->keyscan = fake_keyscan;
     svc->kh_bound = fake_kh_bound;
     svc->kh_pin = fake_kh_pin;
     svc->ssh_exec = fake_ssh;
-    svc->iam_get_caller_identity = fake_identity;
+    svc->libaws_iam_get_caller_identity = fake_identity;
     svc->tool_available = fake_tool_available;
 
     instance_runtime_init(rt, &cfg, NULL, svc, 0, 0, 0);

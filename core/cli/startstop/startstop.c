@@ -44,12 +44,12 @@ static int reverify_and_bind(instance_runtime *rt, const char *instance_id,
     int rc;
     int exit_code = CLI_EXIT_OK;
 
-    if (rt->svc.ec2_get_console_output == NULL || rt->svc.keyscan == NULL ||
+    if (rt->svc.libaws_ec2_get_console_output == NULL || rt->svc.keyscan == NULL ||
         rt->svc.kh_pin == NULL) {
         return instance_fail(rt, CLI_EXIT_SSH,
                              "host-key verification services unavailable");
     }
-    rc = rt->svc.ec2_get_console_output(rt->svc.ec2, instance_id, &console);
+    rc = rt->svc.libaws_ec2_get_console_output(rt->svc.ec2, instance_id, &console);
     if (rc != 0) {
         return instance_fail(rt, CLI_EXIT_AWS,
                              "cannot fetch console output to verify the host "
@@ -124,9 +124,9 @@ static int reverify_and_bind(instance_runtime *rt, const char *instance_id,
 
 int startstop_execute(instance_runtime *rt, const startstop_options *opts,
                       startstop_action action) {
-    ec2_instance_list list;
-    char instance_id[EC2_INSTANCE_ID_MAX] = {0};
-    char ip[EC2_IP_MAX] = {0};
+    libaws_ec2_instance_list list;
+    char instance_id[LIBAWS_EC2_INSTANCE_ID_MAX] = {0};
+    char ip[LIBAWS_EC2_IP_MAX] = {0};
     char fqdn[STATE_FQDN_MAX] = {0};
     const char *action_name = action == STARTSTOP_STOP ? "stop" : "start";
     const char *store;
@@ -162,16 +162,16 @@ int startstop_execute(instance_runtime *rt, const startstop_options *opts,
     if (rc != CLI_EXIT_OK) {
         return rc;
     }
-    if (rt->svc.ec2_describe_instances == NULL) {
+    if (rt->svc.libaws_ec2_describe_instances == NULL) {
         return instance_fail(rt, CLI_EXIT_USAGE, "EC2 unavailable");
     }
 
     memset(&list, 0, sizeof list);
     {
         const char *const project_values[] = {rt->cfg.project};
-        ec2_filter filter = {"tag:Project", project_values, 1};
+        libaws_ec2_filter filter = {"tag:Project", project_values, 1};
 
-        rc = rt->svc.ec2_describe_instances(rt->svc.ec2, &filter, 1, &list);
+        rc = rt->svc.libaws_ec2_describe_instances(rt->svc.ec2, &filter, 1, &list);
         if (rc != 0) {
             return instance_fail(rt, CLI_EXIT_AWS,
                                  "cannot describe project instances");
@@ -179,12 +179,12 @@ int startstop_execute(instance_runtime *rt, const startstop_options *opts,
     }
 
     if (opts->instance_id != NULL) {
-        const ec2_instance *target = instance_find(&list, opts->instance_id);
+        const libaws_ec2_instance *target = instance_find(&list, opts->instance_id);
 
         if (target == NULL ||
-            ec2_instance_tag(target, "Project") == NULL ||
-            strcmp(ec2_instance_tag(target, "Project"), rt->cfg.project) != 0) {
-            ec2_instance_list_free(&list);
+            libaws_ec2_instance_tag(target, "Project") == NULL ||
+            strcmp(libaws_ec2_instance_tag(target, "Project"), rt->cfg.project) != 0) {
+            libaws_ec2_instance_list_free(&list);
             return instance_fail(
                 rt, CLI_EXIT_USAGE,
                 "instance %s was not found or is not tagged Project=%s",
@@ -193,8 +193,8 @@ int startstop_execute(instance_runtime *rt, const startstop_options *opts,
         snprintf(instance_id, sizeof instance_id, "%s", target->instance_id);
         snprintf(ip, sizeof ip, "%s", target->public_ip);
         snprintf(fqdn, sizeof fqdn, "%s",
-                 ec2_instance_tag(target, "Name") != NULL
-                     ? ec2_instance_tag(target, "Name")
+                 libaws_ec2_instance_tag(target, "Name") != NULL
+                     ? libaws_ec2_instance_tag(target, "Name")
                      : target->instance_id);
     } else {
         size_t running = 0;
@@ -205,7 +205,7 @@ int startstop_execute(instance_runtime *rt, const startstop_options *opts,
             }
         }
         if (running == 0) {
-            ec2_instance_list_free(&list);
+            libaws_ec2_instance_list_free(&list);
             return instance_fail(
                 rt, CLI_EXIT_USAGE,
                 "no running Project instance; launch or specify --instance-id");
@@ -225,7 +225,7 @@ int startstop_execute(instance_runtime *rt, const startstop_options *opts,
                     break;
                 }
             }
-            ec2_instance_list_free(&list);
+            libaws_ec2_instance_list_free(&list);
             return instance_fail(
                 rt, CLI_EXIT_USAGE,
                 "multiple running instances (%s); choose one with "
@@ -240,12 +240,12 @@ int startstop_execute(instance_runtime *rt, const startstop_options *opts,
                      list.items[i].instance_id);
             snprintf(ip, sizeof ip, "%s", list.items[i].public_ip);
             snprintf(fqdn, sizeof fqdn, "%s",
-                     ec2_instance_tag(&list.items[i], "Name") != NULL
-                         ? ec2_instance_tag(&list.items[i], "Name")
+                     libaws_ec2_instance_tag(&list.items[i], "Name") != NULL
+                         ? libaws_ec2_instance_tag(&list.items[i], "Name")
                          : list.items[i].instance_id);
         }
     }
-    ec2_instance_list_free(&list);
+    libaws_ec2_instance_list_free(&list);
 
     if (ip[0] == '\0') {
         return instance_fail(rt, CLI_EXIT_USAGE,

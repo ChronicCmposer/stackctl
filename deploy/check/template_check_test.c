@@ -180,6 +180,21 @@ int main(void) {
     /* Each negative fixture is otherwise-valid and violates exactly the one
      * named rule, so a regression in any single check fails its own test. */
     expect_file(1, "deploy/check/testdata/bad_operator_wildcard.yaml", TC_MODE_OPERATOR);
+    expect_fixture_violation(
+        "deploy/check/testdata/bad_operator_instance_role_self_terminate.yaml",
+        TC_MODE_OPERATOR,
+        "InstanceRole is missing a SelfTerminate-tag-gated TerminateInstances grant",
+        NULL);
+    expect_fixture_violation(
+        "deploy/check/testdata/bad_operator_instance_role_self_terminate_project.yaml",
+        TC_MODE_OPERATOR,
+        "InstanceRole TerminateInstances must be gated on ec2:ResourceTag/Project == !Ref ProjectName",
+        NULL);
+    expect_fixture_violation(
+        "deploy/check/testdata/bad_operator_selfterminate_create_tags.yaml",
+        TC_MODE_OPERATOR,
+        "SelfTerminate CreateTags may apply only the SelfTerminate tag key",
+        NULL);
     expect_file(1, "deploy/check/testdata/bad_operator_runinstances_createaction.yaml",
                 TC_MODE_OPERATOR);
     expect_file(1, "deploy/check/testdata/bad_operator_createaction_prefixed.yaml",

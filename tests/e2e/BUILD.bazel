@@ -28,7 +28,7 @@ cc_test(
         "//core/cli/startstop",
         "//core/cli/status",
         "//core/cli/terminate",
-        "//core/crypto",
+        "//third_party/libaws",
         "//core/knownhosts",
         "//core/state",
         "@yyjson",
@@ -45,7 +45,7 @@ cc_test(
     deps = [
         "//core/cli/launch/common:instance_common",
         "//core/cli/terminate",
-        "//core/crypto",
+        "//third_party/libaws",
         "//core/logs",
         "//core/state",
         "@yyjson",

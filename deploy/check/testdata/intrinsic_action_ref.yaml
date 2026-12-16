@@ -78,6 +78,18 @@ Resources:
                   - ssm:GetParameter
                   - ssm:GetParameters
                 Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/*
+        - PolicyName: InstanceSelfTerminate
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: TerminateSelfTagged
+                Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: !Sub arn:aws:ec2:*:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/Project: !Ref ProjectName
+                    ec2:ResourceTag/SelfTerminate: "true"
         - Fn::If:
             - CertBucketEnabledCondition
             - PolicyName: CertStorageAccess
@@ -177,6 +189,17 @@ Resources:
                   - Project
                   - Name
                   - stackctl:launch-nonce
+          - Sid: CreateTagsSelfTerminate
+            Effect: Allow
+            Action: ec2:CreateTags
+            Resource: !Sub arn:aws:ec2:*:${AWS::AccountId}:instance/*
+            Condition:
+              StringEquals:
+                ec2:ResourceTag/Project: !Ref ProjectName
+                aws:RequestTag/SelfTerminate: "true"
+              ForAllValues:StringEquals:
+                aws:TagKeys:
+                  - SelfTerminate
           - Sid: PassInstanceRole
             Effect: Allow
             Action: iam:PassRole

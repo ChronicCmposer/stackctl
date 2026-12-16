@@ -41,7 +41,7 @@
 struct yyjson_mut_doc;
 
 /* Forward declaration: the identity guard operates on an AWS client. */
-struct aws_ctx;
+struct libaws_ctx;
 
 #ifdef __cplusplus
 extern "C" {
@@ -269,6 +269,7 @@ int cli_cmd_status(cli_ctx *ctx);
 int cli_cmd_start(cli_ctx *ctx);
 int cli_cmd_stop(cli_ctx *ctx);
 int cli_cmd_logs(cli_ctx *ctx);
+int cli_cmd_reset_ddns(cli_ctx *ctx);
 
 /* ------------------------------------------------------------------------- */
 /* Output                                                                    */
@@ -391,7 +392,7 @@ void cli_print_command_usage(FILE *out, const char *program,
  * verification is intentionally out of scope (there is no configured account
  * key); this mirrors the existing per-verb guards.
  */
-int cli_assert_operator_identity(struct aws_ctx *aws, const char *project);
+int cli_assert_operator_identity(struct libaws_ctx *aws, const char *project);
 
 /* ------------------------------------------------------------------------- */
 /* Signals                                                                   */
@@ -423,11 +424,11 @@ void cli_signal_mark_consumed(void);
 int cli_signal_consumed(void);
 
 /*
- * Abort callback for interruptible library waits (aws_abort_fn shape): returns
+ * Abort callback for interruptible library waits (libaws_abort_fn shape): returns
  * non-zero once the first SIGINT/SIGTERM was recorded. `user` is unused.
  *
- * Verb layers install it on their AWS client with aws_set_abort_hook(), so
- * cfn/ec2 waiters built on aws_wait() stop with EINTR instead of ignoring the
+ * Verb layers install it on their AWS client with libaws_set_abort_hook(), so
+ * cfn/ec2 waiters built on libaws_wait() stop with EINTR instead of ignoring the
  * signal until the operation completes.
  */
 int cli_abort_check(void *user);

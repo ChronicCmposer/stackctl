@@ -1,13 +1,14 @@
 /*
  * network_seam_test.c — runtime/link check for the closed network seam (spec §9).
  *
- * The design allows network symbols only in core/aws, core/ddns, core/dns (and
- * the status IP-echo call site). This test links every non-transport module
- * into one binary with its own poison definitions of the libc socket/DNS entry
- * points, then drives their fake-transport surfaces. Any accidental direct
- * socket/DNS call from those modules resolves here instead of libc and fails
- * the assertion; libcurl and c-ares are only reachable through core/aws and
- * core/dns, which this target does not drive. No real sockets are opened.
+ * The design allows network symbols only in libaws (the pinned AWS transport),
+ * core/ddns, core/dns (and the status IP-echo call site). This test links every
+ * non-transport module into one binary with its own poison definitions of the
+ * libc socket/DNS entry points, then drives their fake-transport surfaces. Any
+ * accidental direct socket/DNS call from those modules resolves here instead
+ * of libc and fails the assertion; libcurl and c-ares are only reachable
+ * through libaws and core/dns, which this target does not drive. No real
+ * sockets are opened.
  */
 
 #include <dirent.h>
@@ -21,18 +22,18 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "core/aws/aws.h"
-#include "core/cfn/cfn.h"
-#include "core/cfn/cfn_internal.h"
+#include "libaws/aws.h"
+#include "libaws/cfn.h"
+#include "libaws/internal/cfn_internal.h"
 #include "core/cli/common/cli.h"
 #include "core/config/config.h"
-#include "core/crypto/crypto.h"
-#include "core/ec2/ec2.h"
+#include "libaws/crypto.h"
+#include "libaws/ec2.h"
 #include "core/ini/ini.h"
 #include "core/knownhosts/knownhosts.h"
-#include "core/s3/s3.h"
-#include "core/s3/s3_internal.h"
-#include "core/ssm/ssm.h"
+#include "libaws/s3.h"
+#include "libaws/internal/s3_internal.h"
+#include "libaws/ssm.h"
 #include "core/state/state.h"
 
 static int failures;
@@ -92,7 +93,7 @@ void *gethostbyname(const char *name) {
 /* Fake transports                                                           */
 /* ------------------------------------------------------------------------- */
 
-static int fake_cfn_send(aws_ctx *ctx, const aws_req *req, aws_resp *resp,
+static int fake_cfn_send(libaws_ctx *ctx, const libaws_req *req, libaws_resp *resp,
                          void *ud) {
     (void)ctx;
     (void)req;
@@ -101,7 +102,7 @@ static int fake_cfn_send(aws_ctx *ctx, const aws_req *req, aws_resp *resp,
     return ENOENT;
 }
 
-static int fake_s3_send(void *ud, const aws_req *req, aws_resp *resp) {
+static int fake_s3_send(void *ud, const libaws_req *req, libaws_resp *resp) {
     (void)ud;
     (void)req;
     memset(resp, 0, sizeof *resp);
@@ -178,7 +179,7 @@ int main(void) {
     /* crypto: pure computation */
     {
         uint8_t digest[32];
-        crypto_sha256("abc", 3, digest);
+        libaws_crypto_sha256("abc", 3, digest);
         CHECK(digest[0] == 0xba, "sha256 of abc");
     }
 
@@ -215,27 +216,27 @@ int main(void) {
 
     /* Service clients constructed over fake transports never reach the wire. */
     {
-        cfn_client *cfn = NULL;
-        ec2_client *ec2 = NULL;
-        ssm_client *ssm = NULL;
-        s3_client *s3 = NULL;
+        libaws_cfn_client *cfn = NULL;
+        libaws_ec2_client *ec2 = NULL;
+        libaws_ssm_client *ssm = NULL;
+        libaws_s3_client *s3 = NULL;
 
-        CHECK(cfn_client_create_with_transport(&cfn, NULL, fake_cfn_send,
+        CHECK(libaws_cfn_client_create_with_transport(&cfn, NULL, fake_cfn_send,
                                                NULL) == 0,
               "cfn fake client");
-        cfn_client_destroy(cfn);
-        /* Client constructors require a real aws_ctx; NULL is a safe
+        libaws_cfn_client_destroy(cfn);
+        /* Client constructors require a real libaws_ctx; NULL is a safe
          * argument check, and the free path keeps the modules linked. */
-        CHECK(ec2_client_init(&ec2, NULL, "us-east-1") == EINVAL,
+        CHECK(libaws_ec2_client_init(&ec2, NULL, "us-east-1") == EINVAL,
               "ec2 rejects a NULL aws context");
-        ec2_client_free(ec2);
-        CHECK(ssm_client_init(&ssm, NULL, "us-east-1") == EINVAL,
+        libaws_ec2_client_free(ec2);
+        CHECK(libaws_ssm_client_init(&ssm, NULL, "us-east-1") == EINVAL,
               "ssm rejects a NULL aws context");
-        ssm_client_free(ssm);
-        CHECK(s3_client_init_with_transport(&s3, "us-east-1", fake_s3_send,
+        libaws_ssm_client_free(ssm);
+        CHECK(libaws_s3_client_init_with_transport(&s3, "us-east-1", fake_s3_send,
                                             NULL) == 0,
               "s3 fake client");
-        s3_client_free(s3);
+        libaws_s3_client_free(s3);
     }
 
     /* CLI substrate is pure: parsing and redaction allocate no sockets. */

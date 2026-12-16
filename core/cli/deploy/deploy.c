@@ -9,6 +9,7 @@
  */
 
 #include "deploy_internal.h"
+#include "stackctl_aws.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -20,12 +21,12 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "core/aws/aws.h"
-#include "core/crypto/crypto.h"
-#include "core/ec2/ec2.h"
-#include "core/s3/s3.h"
-#include "core/ssm/ssm.h"
-#include "iam.h"
+#include "libaws/aws.h"
+#include "libaws/crypto.h"
+#include "libaws/ec2.h"
+#include "libaws/s3.h"
+#include "libaws/ssm.h"
+#include "libaws/iam.h"
 #include "template_check.h"
 #include "yyjson.h"
 
@@ -96,7 +97,7 @@ static void sha256_hex(const void *data, size_t len, char out[65]) {
     uint8_t digest[32];
     static const char hex[] = "0123456789abcdef";
 
-    crypto_sha256(data, len, digest);
+    libaws_crypto_sha256(data, len, digest);
     for (size_t i = 0; i < sizeof(digest); i++) {
         out[i * 2] = hex[digest[i] >> 4];
         out[i * 2 + 1] = hex[digest[i] & 0x0f];
@@ -465,7 +466,7 @@ size_t deploy_ambiguous_tag_error(const char *tags_output, char *out,
     return found;
 }
 
-size_t deploy_collect_release_tags(const s3_object_list *listing, char *out,
+size_t deploy_collect_release_tags(const libaws_s3_object_list *listing, char *out,
                                    size_t cap) {
     size_t found = 0;
     size_t used = 0;
@@ -601,44 +602,44 @@ size_t deploy_prune_mark(deploy_release_entry *entries, size_t count,
 
 static int ssm_fetch(const char *profile, const char *region, const char *name,
                      char *out, size_t cap) {
-    aws_ctx *aws = NULL;
-    ssm_client *client = NULL;
-    ssm_parameter parameter = {0};
+    libaws_ctx *aws = NULL;
+    libaws_ssm_client *client = NULL;
+    libaws_ssm_parameter parameter = {0};
     int rc;
 
-    rc = aws_init(&aws, profile);
+    rc = stackctl_aws_init(&aws, profile);
     if (rc != 0) {
         return rc;
     }
-    aws_set_abort_hook(aws, cli_abort_check, NULL);
-    rc = ssm_client_init(&client, aws, region);
+    libaws_set_abort_hook(aws, cli_abort_check, NULL);
+    rc = libaws_ssm_client_init(&client, aws, region);
     if (rc == 0) {
-        rc = ssm_get_parameter(client, name, 0, &parameter);
+        rc = libaws_ssm_get_parameter(client, name, 0, &parameter);
     }
     if (rc == 0) {
         snprintf(out, cap, "%s",
                  parameter.value != NULL ? parameter.value : "");
     }
-    ssm_parameter_free(&parameter);
-    ssm_client_free(client);
-    aws_free(aws);
+    libaws_ssm_parameter_free(&parameter);
+    libaws_ssm_client_free(client);
+    libaws_ctx_destroy(aws);
     return rc;
 }
 
-static int s3_open(const char *profile, const char *region, aws_ctx **aws_out,
-                   s3_client **client_out) {
-    aws_ctx *aws = NULL;
-    s3_client *client = NULL;
+static int s3_open(const char *profile, const char *region, libaws_ctx **aws_out,
+                   libaws_s3_client **client_out) {
+    libaws_ctx *aws = NULL;
+    libaws_s3_client *client = NULL;
     int rc;
 
-    rc = aws_init(&aws, profile);
+    rc = stackctl_aws_init(&aws, profile);
     if (rc != 0) {
         return rc;
     }
-    aws_set_abort_hook(aws, cli_abort_check, NULL);
-    rc = s3_client_init(&client, aws, region);
+    libaws_set_abort_hook(aws, cli_abort_check, NULL);
+    rc = libaws_s3_client_init(&client, aws, region);
     if (rc != 0) {
-        aws_free(aws);
+        libaws_ctx_destroy(aws);
         return rc;
     }
     *aws_out = aws;
@@ -646,9 +647,9 @@ static int s3_open(const char *profile, const char *region, aws_ctx **aws_out,
     return 0;
 }
 
-static void s3_close(aws_ctx *aws, s3_client *client) {
-    s3_client_free(client);
-    aws_free(aws);
+static void s3_close(libaws_ctx *aws, libaws_s3_client *client) {
+    libaws_s3_client_free(client);
+    libaws_ctx_destroy(aws);
 }
 
 static int make_camel_arch(const char *arch, char *out, size_t cap) {
@@ -888,19 +889,19 @@ int deploy_prod_freshness_for_test(const char *repo_root, const char *bazel,
 
 static int prod_bucket(void *ud, const char *project, const char *region,
                        char *out, size_t cap) {
-    aws_ctx *aws = NULL;
+    libaws_ctx *aws = NULL;
     char *account = NULL;
     char *arn = NULL;
     char *user_id = NULL;
     int rc;
 
     (void)ud;
-    rc = aws_init(&aws, project);
+    rc = stackctl_aws_init(&aws, project);
     if (rc != 0) {
         return rc;
     }
-    aws_set_abort_hook(aws, cli_abort_check, NULL);
-    rc = iam_get_caller_identity(aws, &account, &arn, &user_id);
+    libaws_set_abort_hook(aws, cli_abort_check, NULL);
+    rc = libaws_iam_get_caller_identity(aws, &account, &arn, &user_id);
     if (rc == 0) {
         snprintf(out, cap, "%s-artifacts-%s-%s", project,
                  account != NULL ? account : "", region);
@@ -908,7 +909,7 @@ static int prod_bucket(void *ud, const char *project, const char *region,
     free(account);
     free(arn);
     free(user_id);
-    aws_free(aws);
+    libaws_ctx_destroy(aws);
     return rc;
 }
 
@@ -954,29 +955,29 @@ static int prod_resolve_ami(void *ud, const stackctl_config *cfg,
 
 static int prod_ami_exists(void *ud, const char *region, const char *ami,
                            int *found) {
-    aws_ctx *aws = NULL;
-    ec2_client *client = NULL;
-    ec2_image_list images = {0};
+    libaws_ctx *aws = NULL;
+    libaws_ec2_client *client = NULL;
+    libaws_ec2_image_list images = {0};
     const char *ids[1] = {ami};
     int rc;
 
     const struct prod_context *ctx = ud;
 
-    rc = aws_init(&aws, ctx != NULL ? ctx->project : "default");
+    rc = stackctl_aws_init(&aws, ctx != NULL ? ctx->project : "default");
     if (rc != 0) {
         return rc;
     }
-    aws_set_abort_hook(aws, cli_abort_check, NULL);
-    rc = ec2_client_init(&client, aws, region);
+    libaws_set_abort_hook(aws, cli_abort_check, NULL);
+    rc = libaws_ec2_client_init(&client, aws, region);
     if (rc == 0) {
-        rc = ec2_describe_images(client, ids, 1, &images);
+        rc = libaws_ec2_describe_images(client, ids, 1, &images);
     }
     if (rc == 0) {
         *found = images.count > 0;
     }
-    ec2_image_list_free(&images);
-    ec2_client_free(client);
-    aws_free(aws);
+    libaws_ec2_image_list_free(&images);
+    libaws_ec2_client_free(client);
+    libaws_ctx_destroy(aws);
     return rc;
 }
 
@@ -988,11 +989,11 @@ static int manifest_key(const char *tag, char *out, size_t cap) {
 
 static int prod_release_exists(void *ud, const char *bucket, const char *tag,
                                int *exists) {
-    aws_ctx *aws = NULL;
-    s3_client *client = NULL;
+    libaws_ctx *aws = NULL;
+    libaws_s3_client *client = NULL;
     char key[512];
     unsigned long long size = 0;
-    char etag[S3_ETAG_MAX];
+    char etag[LIBAWS_S3_ETAG_MAX];
     int rc;
 
     const struct prod_context *ctx = ud;
@@ -1006,7 +1007,7 @@ static int prod_release_exists(void *ud, const char *bucket, const char *tag,
     if (rc != 0) {
         return rc;
     }
-    rc = s3_head_object(client, bucket, key, &size, etag);
+    rc = libaws_s3_head_object(client, bucket, key, &size, etag);
     s3_close(aws, client);
     if (rc == ENOENT) {
         *exists = 0;
@@ -1022,8 +1023,8 @@ static int prod_release_exists(void *ud, const char *bucket, const char *tag,
 /* Verify every manifest member by read-back; return the manifest sha. */
 static int prod_verify_release(void *ud, const char *bucket, const char *tag,
                                char *sha_out, size_t cap) {
-    aws_ctx *aws = NULL;
-    s3_client *client = NULL;
+    libaws_ctx *aws = NULL;
+    libaws_s3_client *client = NULL;
     char key[512];
     char *manifest = NULL;
     size_t len = 0;
@@ -1040,7 +1041,7 @@ static int prod_verify_release(void *ud, const char *bucket, const char *tag,
     if (rc != 0) {
         return rc;
     }
-    rc = s3_get_object(client, bucket, key, &manifest, &len);
+    rc = libaws_s3_get_object(client, bucket, key, &manifest, &len);
     if (rc == 0) {
         char digest[65];
         char *line = manifest;
@@ -1086,12 +1087,12 @@ static int prod_verify_release(void *ud, const char *bucket, const char *tag,
                 } else {
                     /* HEAD proves existence; GET verifies the member sha. */
                     unsigned long long size = 0;
-                    char etag[S3_ETAG_MAX];
+                    char etag[LIBAWS_S3_ETAG_MAX];
 
-                    rc = s3_head_object(client, bucket, object_key, &size,
+                    rc = libaws_s3_head_object(client, bucket, object_key, &size,
                                         etag);
                     if (rc == 0) {
-                        rc = s3_get_object_sha256(client, bucket, object_key,
+                        rc = libaws_s3_get_object_sha256(client, bucket, object_key,
                                                   sha, &payload, &payload_len);
                     }
                     free(payload);
@@ -1133,7 +1134,7 @@ static size_t trim_member_name(char *name) {
  * full re-hash in prod_verify_release stays reserved for publish provenance
  * (prune tolerates false negatives: unverifiable releases are kept).
  */
-static int cheap_verify_manifest_members(s3_client *client, const char *bucket,
+static int cheap_verify_manifest_members(libaws_s3_client *client, const char *bucket,
                                          const char *tag, char *manifest) {
     char *line = manifest;
     int member_count = 0;
@@ -1145,7 +1146,7 @@ static int cheap_verify_manifest_members(s3_client *client, const char *bucket,
         char *name = NULL;
         char object_key[768];
         unsigned long long size = 0;
-        char etag[S3_ETAG_MAX];
+        char etag[LIBAWS_S3_ETAG_MAX];
         int rc = 0;
 
         if (newline != NULL) {
@@ -1173,7 +1174,7 @@ static int cheap_verify_manifest_members(s3_client *client, const char *bucket,
             return ENAMETOOLONG;
         } else {
             member_count++;
-            rc = s3_head_object(client, bucket, object_key, &size, etag);
+            rc = libaws_s3_head_object(client, bucket, object_key, &size, etag);
             if (rc == 0 && size == 0) {
                 rc = EBADMSG; /* present but empty: inconsistent payload */
             }
@@ -1204,8 +1205,8 @@ static int prod_verify_release_cheap(void *ud, const char *bucket,
                                      const char *tag, char *sha_out,
                                      size_t cap) {
     const struct prod_context *ctx = ud;
-    aws_ctx *aws = NULL;
-    s3_client *client = NULL;
+    libaws_ctx *aws = NULL;
+    libaws_s3_client *client = NULL;
     char key[512];
     char *manifest = NULL;
     size_t len = 0;
@@ -1220,7 +1221,7 @@ static int prod_verify_release_cheap(void *ud, const char *bucket,
     if (rc != 0) {
         return rc;
     }
-    rc = s3_get_object(client, bucket, key, &manifest, &len);
+    rc = libaws_s3_get_object(client, bucket, key, &manifest, &len);
     if (rc == 0) {
         char digest[65];
 
@@ -1302,7 +1303,7 @@ size_t deploy_prune_verify(deploy_release_entry *entries, size_t count,
     return remaining;
 }
 
-static int upload_artifact(s3_client *client, const char *bucket,
+static int upload_artifact(libaws_s3_client *client, const char *bucket,
                            const char *tag, const char *path,
                            buffer *manifest, FILE *err) {
     FILE *file;
@@ -1368,13 +1369,13 @@ static int upload_artifact(s3_client *client, const char *bucket,
         return ENAMETOOLONG;
     }
 
-    rc = s3_put_object(client, bucket, side_key, sidecar, strlen(sidecar),
+    rc = libaws_s3_put_object(client, bucket, side_key, sidecar, strlen(sidecar),
                        "text/plain", NULL);
     if (rc != 0) {
         fprintf(err, "stackctl: s3 put %s failed: %s\n", side_key,
                 strerror(rc));
     } else {
-        rc = s3_put_object(client, bucket, object_key, data, (size_t)size,
+        rc = libaws_s3_put_object(client, bucket, object_key, data, (size_t)size,
                            "application/octet-stream", NULL);
         if (rc != 0) {
             fprintf(err, "stackctl: s3 put %s failed: %s\n", object_key,
@@ -1401,17 +1402,17 @@ static int upload_artifact(s3_client *client, const char *bucket,
  * manifest. The partial-prefix wipe is best effort: a list or delete failure
  * warns and continues, because an incomplete cleanup must not block a publish.
  */
-static int publish_paths(s3_client *client, const char *bucket, const char *tag,
+static int publish_paths(libaws_s3_client *client, const char *bucket, const char *tag,
                          const char *paths, FILE *err, char *sha_out,
                          size_t cap) {
     buffer manifest = {0};
     char prefix[512];
-    s3_object_list existing = {0};
+    libaws_s3_object_list existing = {0};
     char *cursor = (char *)paths;
     int rc;
 
     snprintf(prefix, sizeof(prefix), "releases/%s/", tag);
-    rc = s3_list_objects_v2(client, bucket, prefix, &existing);
+    rc = libaws_s3_list_objects_v2(client, bucket, prefix, &existing);
     if (rc != 0) {
         fprintf(err,
                 "stackctl: warning: s3 list %s failed: %s; continuing without "
@@ -1419,7 +1420,7 @@ static int publish_paths(s3_client *client, const char *bucket, const char *tag,
                 prefix, strerror(rc));
     } else {
         for (size_t i = 0; i < existing.count; i++) {
-            int drc = s3_delete_object(client, bucket, existing.items[i].key);
+            int drc = libaws_s3_delete_object(client, bucket, existing.items[i].key);
 
             if (drc != 0) {
                 fprintf(err, "stackctl: warning: s3 delete %s failed: %s\n",
@@ -1427,7 +1428,7 @@ static int publish_paths(s3_client *client, const char *bucket, const char *tag,
             }
         }
     }
-    s3_object_list_free(&existing);
+    libaws_s3_object_list_free(&existing);
 
     while (cursor != NULL && *cursor != '\0') {
         char *line = cursor;
@@ -1465,7 +1466,7 @@ static int publish_paths(s3_client *client, const char *bucket, const char *tag,
         snprintf(sha_out, cap, "%s", digest);
         snprintf(manifest_key_name, sizeof(manifest_key_name),
                  "releases/%s/release-manifest.txt", tag);
-        rc = s3_put_object(client, bucket, manifest_key_name, manifest.data,
+        rc = libaws_s3_put_object(client, bucket, manifest_key_name, manifest.data,
                            manifest.len, "text/plain", NULL);
         if (rc != 0) {
             fprintf(err, "stackctl: s3 put %s failed: %s\n", manifest_key_name,
@@ -1477,7 +1478,7 @@ static int publish_paths(s3_client *client, const char *bucket, const char *tag,
 }
 
 /* Test-only: drive the production publish path with an injected S3 client. */
-int deploy_prod_publish_paths_for_test(s3_client *client, const char *bucket,
+int deploy_prod_publish_paths_for_test(libaws_s3_client *client, const char *bucket,
                                        const char *tag, const char *paths,
                                        FILE *err, char *sha_out, size_t cap) {
     return publish_paths(client, bucket, tag, paths, err, sha_out, cap);
@@ -1614,8 +1615,8 @@ int deploy_prod_preflight_publish_for_test(const char *repo_root,
 static int prod_publish_release(void *ud, const char *bucket, const char *tag,
                                 const char *repo_root, const char *targets,
                                 char *sha_out, size_t cap) {
-    aws_ctx *aws = NULL;
-    s3_client *client = NULL;
+    libaws_ctx *aws = NULL;
+    libaws_s3_client *client = NULL;
     char *paths = NULL;
     int rc;
 
@@ -1661,104 +1662,104 @@ static int prod_publish_release(void *ud, const char *bucket, const char *tag,
 /* Production CFN vtable                                                     */
 /* ------------------------------------------------------------------------- */
 
-static int prod_aws_init(void *ud, const char *profile, aws_ctx **out) {
+static int prod_aws_init(void *ud, const char *profile, libaws_ctx **out) {
     int rc;
 
     (void)ud;
-    rc = aws_init(out, profile);
+    rc = stackctl_aws_init(out, profile);
     if (rc != 0) {
         return rc;
     }
-    aws_set_abort_hook(*out, cli_abort_check, NULL);
+    libaws_set_abort_hook(*out, cli_abort_check, NULL);
     return 0;
 }
 
 /* Test-only entry point for the production init seam. */
-int deploy_prod_aws_init_for_test(const char *profile, aws_ctx **out) {
+int deploy_prod_aws_init_for_test(const char *profile, libaws_ctx **out) {
     return prod_aws_init(NULL, profile, out);
 }
 
-static int prod_assert_identity(void *ud, aws_ctx *aws, const char *project) {
+static int prod_assert_identity(void *ud, libaws_ctx *aws, const char *project) {
     (void)ud;
     return cli_assert_operator_identity(aws, project);
 }
 
-static void prod_aws_free(void *ud, aws_ctx *aws) {
+static void prod_aws_free(void *ud, libaws_ctx *aws) {
     (void)ud;
-    aws_free(aws);}
+    libaws_ctx_destroy(aws);}
 
-static int prod_cfn_create(void *ud, aws_ctx *aws, cfn_client **out) {
+static int prod_cfn_create(void *ud, libaws_ctx *aws, libaws_cfn_client **out) {
     (void)ud;
-    return cfn_client_create(out, aws);
+    return libaws_cfn_client_create(out, aws);
 }
 
-static void prod_cfn_destroy(void *ud, cfn_client *client) {
+static void prod_cfn_destroy(void *ud, libaws_cfn_client *client) {
     (void)ud;
-    cfn_client_destroy(client);
+    libaws_cfn_client_destroy(client);
 }
 
-static int prod_describe(void *ud, cfn_client *client, const char *region,
-                         const char *stack_name, cfn_stack_list *out) {
+static int prod_describe(void *ud, libaws_cfn_client *client, const char *region,
+                         const char *stack_name, libaws_cfn_stack_list *out) {
     (void)ud;
-    return cfn_describe_stacks(client, region, stack_name, out);
+    return libaws_cfn_describe_stacks(client, region, stack_name, out);
 }
 
-static void prod_stack_list_free(void *ud, cfn_stack_list *list) {
+static void prod_stack_list_free(void *ud, libaws_cfn_stack_list *list) {
     (void)ud;
-    cfn_stack_list_free(list);
+    libaws_cfn_stack_list_free(list);
 }
 
-static int prod_create_cs(void *ud, cfn_client *client, const char *region,
-                          const cfn_change_set_spec *spec,
-                          cfn_change_set_result *out) {
+static int prod_create_cs(void *ud, libaws_cfn_client *client, const char *region,
+                          const libaws_cfn_change_set_spec *spec,
+                          libaws_cfn_change_set_result *out) {
     (void)ud;
-    return cfn_create_change_set(client, region, spec, out);
+    return libaws_cfn_create_change_set(client, region, spec, out);
 }
 
-static int prod_wait_cs(void *ud, cfn_client *client, const char *region,
+static int prod_wait_cs(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack, const char *cs, int attempts,
                         int interval, int *timed_out, int *no_changes) {
     (void)ud;
-    return cfn_wait_for_change_set(client, region, stack, cs, attempts, interval,
+    return libaws_cfn_wait_for_change_set(client, region, stack, cs, attempts, interval,
                                    timed_out, no_changes);
 }
 
-static int prod_desc_cs(void *ud, cfn_client *client, const char *region,
+static int prod_desc_cs(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack, const char *cs,
-                        cfn_change_set *out) {
+                        libaws_cfn_change_set *out) {
     (void)ud;
-    return cfn_describe_change_set(client, region, stack, cs, out);
+    return libaws_cfn_describe_change_set(client, region, stack, cs, out);
 }
 
-static void prod_change_set_free(void *ud, cfn_change_set *cs) {
+static void prod_change_set_free(void *ud, libaws_cfn_change_set *cs) {
     (void)ud;
-    cfn_change_set_free(cs);
+    libaws_cfn_change_set_free(cs);
 }
 
-static int prod_execute(void *ud, cfn_client *client, const char *region,
+static int prod_execute(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack, const char *cs) {
     (void)ud;
-    return cfn_execute_change_set(client, region, stack, cs);
+    return libaws_cfn_execute_change_set(client, region, stack, cs);
 }
 
-static int prod_delete_cs(void *ud, cfn_client *client, const char *region,
+static int prod_delete_cs(void *ud, libaws_cfn_client *client, const char *region,
                           const char *stack, const char *cs) {
     (void)ud;
-    return cfn_delete_change_set(client, region, stack, cs);
+    return libaws_cfn_delete_change_set(client, region, stack, cs);
 }
 
-static int prod_wait_stack(void *ud, cfn_client *client, const char *region,
-                           const char *stack, cfn_wait_operation op,
+static int prod_wait_stack(void *ud, libaws_cfn_client *client, const char *region,
+                           const char *stack, libaws_cfn_wait_operation op,
                            int attempts, int interval, int *timed_out) {
     (void)ud;
-    return cfn_wait_for_stack(client, region, stack, op, attempts, interval,
+    return libaws_cfn_wait_for_stack(client, region, stack, op, attempts, interval,
                               timed_out);
 }
 
-static int prod_delete_stack(void *ud, cfn_client *client, const char *region,
+static int prod_delete_stack(void *ud, libaws_cfn_client *client, const char *region,
                              const char *stack) {
     (void)ud;
-    return cfn_delete_stack(client, region, stack);
+    return libaws_cfn_delete_stack(client, region, stack);
 }
 
 /*
@@ -1837,22 +1838,22 @@ static int prod_read_template(void *ud, const char *repo_root,
 
 static int prod_count_live(void *ud, const char *region, int *count) {
     const struct prod_context *ctx = ud;
-    aws_ctx *aws = NULL;
-    ec2_client *client = NULL;
-    ec2_instance_list list = {0};
+    libaws_ctx *aws = NULL;
+    libaws_ec2_client *client = NULL;
+    libaws_ec2_instance_list list = {0};
     const char *project_values[1];
     const char *state_values[2] = {"running", "pending"};
-    ec2_filter filters[2];
+    libaws_ec2_filter filters[2];
     int rc;
 
-    rc = aws_init(&aws, ctx != NULL ? ctx->project : "default");
+    rc = stackctl_aws_init(&aws, ctx != NULL ? ctx->project : "default");
     if (rc != 0) {
         return rc;
     }
-    aws_set_abort_hook(aws, cli_abort_check, NULL);
-    rc = ec2_client_init(&client, aws, region);
+    libaws_set_abort_hook(aws, cli_abort_check, NULL);
+    rc = libaws_ec2_client_init(&client, aws, region);
     if (rc != 0) {
-        aws_free(aws);
+        libaws_ctx_destroy(aws);
         return rc;
     }
     project_values[0] = ctx != NULL ? ctx->project : "";
@@ -1862,13 +1863,13 @@ static int prod_count_live(void *ud, const char *region, int *count) {
     filters[1].name = "instance-state-name";
     filters[1].values = state_values;
     filters[1].value_count = 2;
-    rc = ec2_describe_instances(client, filters, 2, &list);
+    rc = libaws_ec2_describe_instances(client, filters, 2, &list);
     if (rc == 0) {
         *count = (int)list.count;
     }
-    ec2_instance_list_free(&list);
-    ec2_client_free(client);
-    aws_free(aws);
+    libaws_ec2_instance_list_free(&list);
+    libaws_ec2_client_free(client);
+    libaws_ctx_destroy(aws);
     return rc;
 }
 
@@ -1912,9 +1913,9 @@ static int cheap_verify_candidate(void *ud, const char *tag) {
 static int prod_prune(void *ud, const char *bucket, const char *pinned,
                       const char *previous, const char *just_uploaded) {
     const struct prod_context *ctx = ud;
-    aws_ctx *aws = NULL;
-    s3_client *client = NULL;
-    s3_object_list listing = {0};
+    libaws_ctx *aws = NULL;
+    libaws_s3_client *client = NULL;
+    libaws_s3_object_list listing = {0};
     deploy_release_entry entries[256] = {0};
     deploy_prune_result prune_result = {0};
     cheap_verify_ctx verify_ctx = {ctx, bucket};
@@ -1927,7 +1928,7 @@ static int prod_prune(void *ud, const char *bucket, const char *pinned,
     if (rc != 0) {
         return rc;
     }
-    rc = s3_list_objects_v2(client, bucket, "releases/", &listing);
+    rc = libaws_s3_list_objects_v2(client, bucket, "releases/", &listing);
     if (rc != 0) {
         s3_close(aws, client);
         return rc;
@@ -1974,7 +1975,7 @@ static int prod_prune(void *ud, const char *bucket, const char *pinned,
             }
         }
     }
-    s3_object_list_free(&listing);
+    libaws_s3_object_list_free(&listing);
 
     (void)deploy_prune_mark(entries, entry_count, pinned, previous,
                             just_uploaded, now);
@@ -1987,7 +1988,7 @@ static int prod_prune(void *ud, const char *bucket, const char *pinned,
     rc = 0;
     for (size_t i = 0; i < entry_count; i++) {
         char prefix[256];
-        s3_object_list prefix_list = {0};
+        libaws_s3_object_list prefix_list = {0};
 
         if (entries[i].delete_me == 0) {
             continue;
@@ -1996,9 +1997,9 @@ static int prod_prune(void *ud, const char *bucket, const char *pinned,
             (int)sizeof(prefix)) {
             continue;
         }
-        if (s3_list_objects_v2(client, bucket, prefix, &prefix_list) == 0) {
+        if (libaws_s3_list_objects_v2(client, bucket, prefix, &prefix_list) == 0) {
             for (size_t j = 0; j < prefix_list.count; j++) {
-                if (s3_delete_object(client, bucket,
+                if (libaws_s3_delete_object(client, bucket,
                                      prefix_list.items[j].key) != 0) {
                     rc = EIO;
                 }
@@ -2006,7 +2007,7 @@ static int prod_prune(void *ud, const char *bucket, const char *pinned,
         } else {
             rc = EIO;
         }
-        s3_object_list_free(&prefix_list);
+        libaws_s3_object_list_free(&prefix_list);
     }
     s3_close(aws, client);
     return rc;
@@ -2015,9 +2016,9 @@ static int prod_prune(void *ud, const char *bucket, const char *pinned,
 static int prod_list_releases(void *ud, const char *bucket, char *out,
                                size_t cap) {
     const struct prod_context *ctx = ud;
-    aws_ctx *aws = NULL;
-    s3_client *client = NULL;
-    s3_object_list listing = {0};
+    libaws_ctx *aws = NULL;
+    libaws_s3_client *client = NULL;
+    libaws_s3_object_list listing = {0};
     int rc;
 
     if (out == NULL || cap == 0) {
@@ -2031,11 +2032,11 @@ static int prod_list_releases(void *ud, const char *bucket, char *out,
     }
     /* Single page by design: S3 caps ListObjectsV2 at 1000 keys, so a bucket
      * with more release objects may omit older tags from the hint. */
-    rc = s3_list_objects_v2(client, bucket, "releases/", &listing);
+    rc = libaws_s3_list_objects_v2(client, bucket, "releases/", &listing);
     if (rc == 0) {
         (void)deploy_collect_release_tags(&listing, out, cap);
     }
-    s3_object_list_free(&listing);
+    libaws_s3_object_list_free(&listing);
     s3_close(aws, client);
     return rc;
 }
@@ -2251,7 +2252,7 @@ typedef void (*deploy_param_diff_emit)(void *ud, const char *name,
                                        const char *old_value,
                                        const char *new_value);
 
-static const cfn_parameter *find_param(const cfn_parameter *params,
+static const libaws_cfn_parameter *find_param(const libaws_cfn_parameter *params,
                                        size_t count, const char *key) {
     for (size_t i = 0; i < count; i++) {
         if (strcmp(params[i].key, key) == 0) {
@@ -2267,14 +2268,14 @@ static const cfn_parameter *find_param(const cfn_parameter *params,
  * current parameters missing from the plan are "Removed". Unchanged parameters
  * are skipped. `emit` may be NULL to count only.
  */
-static size_t param_diff_each(const cfn_stack *current,
-                              const cfn_parameter *params, size_t param_count,
+static size_t param_diff_each(const libaws_cfn_stack *current,
+                              const libaws_cfn_parameter *params, size_t param_count,
                               deploy_param_diff_emit emit, void *ud) {
     size_t count = 0;
 
     for (size_t i = 0; i < param_count; i++) {
         const char *old_value =
-            current != NULL ? cfn_stack_parameter(current, params[i].key)
+            current != NULL ? libaws_cfn_stack_parameter(current, params[i].key)
                             : NULL;
 
         if (old_value == NULL) {
@@ -2291,7 +2292,7 @@ static size_t param_diff_each(const cfn_stack *current,
     }
     if (current != NULL) {
         for (size_t i = 0; i < current->parameter_count; i++) {
-            const cfn_parameter *old = &current->parameters[i];
+            const libaws_cfn_parameter *old = &current->parameters[i];
 
             if (find_param(params, param_count, old->key) == NULL) {
                 if (emit != NULL) {
@@ -2318,8 +2319,8 @@ static void emit_param_diff_human(void *ud, const char *name,
     }
 }
 
-size_t deploy_param_diff_write(FILE *out, const cfn_stack *current,
-                               const cfn_parameter *params,
+size_t deploy_param_diff_write(FILE *out, const libaws_cfn_stack *current,
+                               const libaws_cfn_parameter *params,
                                size_t param_count) {
     size_t count;
 
@@ -2367,7 +2368,7 @@ static void emit_param_diff_json(void *ud, const char *name,
 
 static void report_json(const deploy_env *env, const char *stack, size_t changes,
                         int executed, const char *status,
-                        const cfn_stack *current, const cfn_parameter *params,
+                        const libaws_cfn_stack *current, const libaws_cfn_parameter *params,
                         size_t param_count) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root;
@@ -2399,20 +2400,20 @@ static void report_json(const deploy_env *env, const char *stack, size_t changes
 /* Verb body                                                                 */
 /* ------------------------------------------------------------------------- */
 
-static int status_is_healthy(cfn_stack_status status) {
-    return status == CFN_STACK_STATUS_CREATE_COMPLETE ||
-           status == CFN_STACK_STATUS_UPDATE_COMPLETE ||
-           status == CFN_STACK_STATUS_UPDATE_ROLLBACK_COMPLETE;
+static int status_is_healthy(libaws_cfn_stack_status status) {
+    return status == LIBAWS_CFN_STACK_STATUS_CREATE_COMPLETE ||
+           status == LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE ||
+           status == LIBAWS_CFN_STACK_STATUS_UPDATE_ROLLBACK_COMPLETE;
 }
 
-static void add_param(cfn_parameter *params, size_t *count, const char *key,
+static void add_param(libaws_cfn_parameter *params, size_t *count, const char *key,
                       const char *value) {
     snprintf(params[*count].key, sizeof(params[*count].key), "%s", key);
     snprintf(params[*count].value, sizeof(params[*count].value), "%s", value);
     (*count)++;
 }
 
-static int add_release_tags(cfn_tag *tags, size_t *count, const char *tag,
+static int add_release_tags(libaws_cfn_tag *tags, size_t *count, const char *tag,
                             const char *sha) {
     if (tags == NULL || count == NULL || tag == NULL || sha == NULL) {
         return EINVAL;
@@ -2441,7 +2442,7 @@ static void build_change_set_params(const deploy_env *env, const char *project,
                                     int with_release, int ami_pinned,
                                     char ami_ids[2][64],
                                     char ami_arches[2][8], size_t ami_count,
-                                    cfn_parameter *params,
+                                    libaws_cfn_parameter *params,
                                     size_t *param_count) {
     *param_count = 0;
     add_param(params, param_count, "ProjectName", project);
@@ -2551,17 +2552,17 @@ typedef struct deploy_cs_outcome {
  * the caller reports the final outcome; no-change and abort paths report here.
  */
 static int run_change_set(deploy_env *env, const deploy_ops *ops, void *ud,
-                          cfn_client *client, const char *region,
+                          libaws_cfn_client *client, const char *region,
                           const char *stack, const char *change_set_name,
-                          cfn_change_set_type type,
-                          const cfn_parameter *params, size_t param_count,
-                          const cfn_tag *tags, size_t tag_count,
+                          libaws_cfn_change_set_type type,
+                          const libaws_cfn_parameter *params, size_t param_count,
+                          const libaws_cfn_tag *tags, size_t tag_count,
                           const char *template_source, int ask_confirm,
-                          int prior_review, const cfn_stack *current_stack,
+                          int prior_review, const libaws_cfn_stack *current_stack,
                           int live_count, deploy_cs_outcome *out) {
-    cfn_change_set_spec spec = {0};
-    cfn_change_set_result result = {0};
-    cfn_change_set change_set = {0};
+    libaws_cfn_change_set_spec spec = {0};
+    libaws_cfn_change_set_result result = {0};
+    libaws_cfn_change_set change_set = {0};
     int timed_out = 0;
     int no_changes = 0;
     int rc;
@@ -2704,8 +2705,8 @@ static int run_change_set(deploy_env *env, const deploy_ops *ops, void *ud,
     }
     timed_out = 0;
     rc = ops->wait_stack(ud, client, region, stack,
-                         type == CFN_CHANGE_SET_TYPE_CREATE ? CFN_WAIT_CREATE
-                                                            : CFN_WAIT_UPDATE,
+                         type == LIBAWS_CFN_CHANGE_SET_TYPE_CREATE ? LIBAWS_CFN_WAIT_CREATE
+                                                            : LIBAWS_CFN_WAIT_UPDATE,
                          180, 5, &timed_out);
     if (rc != 0 || timed_out != 0) {
         fprintf(env->err,
@@ -2773,28 +2774,28 @@ static int deploy_run_impl(deploy_env *env) {
     const char *template_override;
     int ami_pinned;
     char bucket[256];
-    char stack[CFN_STACK_NAME_MAX];
-    char change_set_name[CFN_CHANGE_SET_NAME_MAX];
+    char stack[LIBAWS_CFN_STACK_NAME_MAX];
+    char change_set_name[LIBAWS_CFN_CHANGE_SET_NAME_MAX];
     char ami_ids[2][64] = {{0}};
     char ami_arches[2][8] = {{0}};
     size_t ami_count = 0;
     const char *const *arches;
     int rollback;
     int exists = 0;
-    aws_ctx *aws = NULL;
-    cfn_client *client = NULL;
-    cfn_stack_list stacks = {0};
-    cfn_change_set_type type = CFN_CHANGE_SET_TYPE_CREATE;
+    libaws_ctx *aws = NULL;
+    libaws_cfn_client *client = NULL;
+    libaws_cfn_stack_list stacks = {0};
+    libaws_cfn_change_set_type type = LIBAWS_CFN_CHANGE_SET_TYPE_CREATE;
     int prior_review = 0;
-    cfn_parameter params[64] = {0};
+    libaws_cfn_parameter params[64] = {0};
     size_t param_count = 0;
-    cfn_tag tags[2] = {0};
+    libaws_cfn_tag tags[2] = {0};
     size_t tag_count = 0;
-    char create_change_set_name[CFN_CHANGE_SET_NAME_MAX];
-    char record_change_set_name[CFN_CHANGE_SET_NAME_MAX];
+    char create_change_set_name[LIBAWS_CFN_CHANGE_SET_NAME_MAX];
+    char record_change_set_name[LIBAWS_CFN_CHANGE_SET_NAME_MAX];
     char prior_pinned[128] = {0};
     int live_count = 0;
-    const cfn_stack *current_stack = NULL;
+    const libaws_cfn_stack *current_stack = NULL;
     int rc;
 
     if (env == NULL || env->cfg == NULL || env->config_dir == NULL) {
@@ -2990,15 +2991,15 @@ static int deploy_run_impl(deploy_env *env) {
      * until that CREATE has completed (the bootstrap branch below). */
     rc = ops->describe_stacks(ud, client, region, stack, &stacks);
     if (rc == ENOENT || (rc == 0 && stacks.count == 0)) {
-        type = CFN_CHANGE_SET_TYPE_CREATE;
+        type = LIBAWS_CFN_CHANGE_SET_TYPE_CREATE;
     } else if (rc != 0) {
         fprintf(env->err, "stackctl: cannot describe %s\n", stack);
         rc = CLI_EXIT_AWS;
         goto done;
     } else {
-        cfn_stack_status status = stacks.items[0].status;
+        libaws_cfn_stack_status status = stacks.items[0].status;
 
-        if (cfn_stack_status_is_in_progress(status)) {
+        if (libaws_cfn_stack_status_is_in_progress(status)) {
             fprintf(env->err,
                     "stackctl: another operation is in progress on %s\n",
                     stack);
@@ -3006,25 +3007,25 @@ static int deploy_run_impl(deploy_env *env) {
             goto done;
         }
         if (status_is_healthy(status)) {
-            type = CFN_CHANGE_SET_TYPE_UPDATE;
-        } else if (status == CFN_STACK_STATUS_REVIEW_IN_PROGRESS) {
-            type = CFN_CHANGE_SET_TYPE_CREATE;
+            type = LIBAWS_CFN_CHANGE_SET_TYPE_UPDATE;
+        } else if (status == LIBAWS_CFN_STACK_STATUS_REVIEW_IN_PROGRESS) {
+            type = LIBAWS_CFN_CHANGE_SET_TYPE_CREATE;
             prior_review = 1;
-        } else if (status == CFN_STACK_STATUS_ROLLBACK_COMPLETE) {
+        } else if (status == LIBAWS_CFN_STACK_STATUS_ROLLBACK_COMPLETE) {
             fprintf(env->err,
                     "stackctl: %s is in ROLLBACK_COMPLETE (failed create); "
                     "delete the stack, then re-run deploy\n",
                     stack);
             rc = CLI_EXIT_AWS;
             goto done;
-        } else if (status == CFN_STACK_STATUS_UPDATE_ROLLBACK_FAILED) {
+        } else if (status == LIBAWS_CFN_STACK_STATUS_UPDATE_ROLLBACK_FAILED) {
             fprintf(env->err,
                     "stackctl: %s is in UPDATE_ROLLBACK_FAILED; run "
                     "`aws cloudformation continue-update-rollback` (manual)\n",
                     stack);
             rc = CLI_EXIT_AWS;
             goto done;
-        } else if (status == CFN_STACK_STATUS_DELETE_FAILED) {
+        } else if (status == LIBAWS_CFN_STACK_STATUS_DELETE_FAILED) {
             fprintf(env->err,
                     "stackctl: %s is in DELETE_FAILED; inspect and remove the "
                     "failed resources, then re-run deploy\n",
@@ -3033,13 +3034,13 @@ static int deploy_run_impl(deploy_env *env) {
             goto done;
         } else {
             fprintf(env->err, "stackctl: %s is in %s; refusing to proceed\n",
-                    stack, cfn_stack_status_string(status));
+                    stack, libaws_cfn_stack_status_string(status));
             rc = CLI_EXIT_AWS;
             goto done;
         }
         {
             const char *pinned =
-                cfn_stack_tag(&stacks.items[0], "stackctl:release-tag");
+                libaws_cfn_stack_tag(&stacks.items[0], "stackctl:release-tag");
 
             if (pinned != NULL) {
                 snprintf(prior_pinned, sizeof(prior_pinned), "%s", pinned);
@@ -3126,7 +3127,7 @@ static int deploy_run_impl(deploy_env *env) {
 
     deploy_cs_outcome outcome = {0};
 
-    if (type == CFN_CHANGE_SET_TYPE_CREATE) {
+    if (type == LIBAWS_CFN_CHANGE_SET_TYPE_CREATE) {
         /*
          * First deploy: create the stack (and its artifact bucket) BEFORE
          * publishing. The CREATE change set carries no release identity — the
@@ -3158,7 +3159,7 @@ static int deploy_run_impl(deploy_env *env) {
                     stack, env->tag);
         }
         rc = run_change_set(env, ops, ud, client, region, stack,
-                            create_change_set_name, CFN_CHANGE_SET_TYPE_CREATE,
+                            create_change_set_name, LIBAWS_CFN_CHANGE_SET_TYPE_CREATE,
                             params, param_count, NULL, 0, template_source, 1,
                             prior_review, current_stack, live_count,
                             &create_outcome);
@@ -3192,7 +3193,7 @@ static int deploy_run_impl(deploy_env *env) {
                     env->tag, stack);
         }
         rc = run_change_set(env, ops, ud, client, region, stack,
-                            record_change_set_name, CFN_CHANGE_SET_TYPE_UPDATE,
+                            record_change_set_name, LIBAWS_CFN_CHANGE_SET_TYPE_UPDATE,
                             params, param_count, tags, tag_count,
                             template_source, 0, 0, current_stack, live_count,
                             &outcome);

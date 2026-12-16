@@ -4,6 +4,7 @@
  */
 
 #include "instance.h"
+#include "stackctl_aws.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -22,46 +23,47 @@ int instance_services_open(instance_services *svc, const char *project,
         return EINVAL;
     }
     memset(svc, 0, sizeof *svc);
-    rc = aws_init(&svc->aws, project);
+    rc = stackctl_aws_init(&svc->aws, project);
     if (rc != 0) {
         return rc;
     }
     /* Long-running waiters must answer SIGINT/SIGTERM. */
-    aws_set_abort_hook(svc->aws, cli_abort_check, NULL);
-    rc = ec2_client_init(&svc->ec2, svc->aws, region);
+    libaws_set_abort_hook(svc->aws, cli_abort_check, NULL);
+    rc = libaws_ec2_client_init(&svc->ec2, svc->aws, region);
     if (rc != 0) {
         instance_services_close(svc);
         return rc;
     }
-    rc = ssm_client_init(&svc->ssm, svc->aws, region);
+    rc = libaws_ssm_client_init(&svc->ssm, svc->aws, region);
     if (rc != 0) {
         instance_services_close(svc);
         return rc;
     }
-    rc = cfn_client_create(&svc->cfn, svc->aws);
+    rc = libaws_cfn_client_create(&svc->cfn, svc->aws);
     if (rc != 0) {
         instance_services_close(svc);
         return rc;
     }
-    rc = s3_client_init(&svc->s3, svc->aws, region);
+    rc = libaws_s3_client_init(&svc->s3, svc->aws, region);
     if (rc != 0) {
         instance_services_close(svc);
         return rc;
     }
 
-    svc->ec2_run_instances = ec2_run_instances;
-    svc->ec2_describe_instances = ec2_describe_instances;
-    svc->ec2_describe_images = ec2_describe_images;
-    svc->ec2_terminate_instances = ec2_terminate_instances;
-    svc->ec2_wait_running = ec2_wait_running_with_public_ip;
-    svc->ec2_wait_terminated = ec2_wait_terminated;
-    svc->ec2_get_console_output = ec2_get_console_output;
+    svc->libaws_ec2_run_instances = libaws_ec2_run_instances;
+    svc->libaws_ec2_describe_instances = libaws_ec2_describe_instances;
+    svc->libaws_ec2_describe_images = libaws_ec2_describe_images;
+    svc->libaws_ec2_terminate_instances = libaws_ec2_terminate_instances;
+    svc->libaws_ec2_tag_instances = libaws_ec2_tag_instances;
+    svc->ec2_wait_running = libaws_ec2_wait_running_with_public_ip;
+    svc->libaws_ec2_wait_terminated = libaws_ec2_wait_terminated;
+    svc->libaws_ec2_get_console_output = libaws_ec2_get_console_output;
 
-    svc->cfn_describe_stacks = cfn_describe_stacks;
-    svc->ssm_get_parameter = ssm_get_parameter;
-    svc->s3_head_object = s3_head_object;
-    svc->s3_list_objects = s3_list_objects_v2;
-    svc->s3_get_object = s3_get_object;
+    svc->libaws_cfn_describe_stacks = libaws_cfn_describe_stacks;
+    svc->libaws_ssm_get_parameter = libaws_ssm_get_parameter;
+    svc->libaws_s3_head_object = libaws_s3_head_object;
+    svc->s3_list_objects = libaws_s3_list_objects_v2;
+    svc->libaws_s3_get_object = libaws_s3_get_object;
 
     svc->dns_a_record = dns_a_record;
     svc->dns_record_exists = dns_record_exists;
@@ -76,7 +78,7 @@ int instance_services_open(instance_services *svc, const char *project,
     svc->kh_bound = kh_bound;
     svc->kh_forget = kh_forget;
     svc->tool_available = instance_tool_available;
-    svc->iam_get_caller_identity = iam_get_caller_identity;
+    svc->libaws_iam_get_caller_identity = libaws_iam_get_caller_identity;
     svc->logs_collect = logs_collect;
     return 0;
 }
@@ -85,11 +87,11 @@ void instance_services_close(instance_services *svc) {
     if (svc == NULL) {
         return;
     }
-    s3_client_free(svc->s3);
-    cfn_client_destroy(svc->cfn);
-    ssm_client_free(svc->ssm);
-    ec2_client_free(svc->ec2);
-    aws_free(svc->aws);
+    libaws_s3_client_free(svc->s3);
+    libaws_cfn_client_destroy(svc->cfn);
+    libaws_ssm_client_free(svc->ssm);
+    libaws_ec2_client_free(svc->ec2);
+    libaws_ctx_destroy(svc->aws);
     memset(svc, 0, sizeof *svc);
 }
 

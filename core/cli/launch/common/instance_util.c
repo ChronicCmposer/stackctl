@@ -9,6 +9,7 @@
 
 #include "instance.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -19,7 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "core/crypto/crypto.h"
+#include "libaws/crypto.h"
 
 /* ------------------------------------------------------------------------- */
 /* Base64                                                                    */
@@ -198,7 +199,7 @@ int instance_key_fingerprint(const char *key_line, char *out, size_t out_size) {
     const char *blob;
     unsigned char decoded[1024];
     size_t decoded_len = 0;
-    uint8_t digest[CRYPTO_SHA256_DIGEST_LEN];
+    uint8_t digest[LIBAWS_CRYPTO_SHA256_DIGEST_LEN];
     char encoded[64];
     size_t encoded_len;
     int rc;
@@ -215,7 +216,7 @@ int instance_key_fingerprint(const char *key_line, char *out, size_t out_size) {
     if (rc != 0) {
         return rc;
     }
-    crypto_sha256(decoded, decoded_len, digest);
+    libaws_crypto_sha256(decoded, decoded_len, digest);
     rc = instance_base64_encode(digest, sizeof digest, encoded, sizeof encoded);
     if (rc != 0) {
         return rc;
@@ -634,7 +635,7 @@ int instance_fqdn(const char *host, const char *domain, char *out,
 
 int instance_client_token(const char *project, const char *nonce, char out[65]) {
     char buffer[INST_PROJECT_MAX + 80];
-    uint8_t digest[CRYPTO_SHA256_DIGEST_LEN];
+    uint8_t digest[LIBAWS_CRYPTO_SHA256_DIGEST_LEN];
     static const char hex[] = "0123456789abcdef";
     int written;
 
@@ -645,7 +646,7 @@ int instance_client_token(const char *project, const char *nonce, char out[65]) 
     if (written < 0 || (size_t)written >= sizeof buffer) {
         return ENAMETOOLONG;
     }
-    crypto_sha256(buffer, (size_t)written, digest);
+    libaws_crypto_sha256(buffer, (size_t)written, digest);
     for (size_t i = 0; i < sizeof digest; i++) {
         out[i * 2] = hex[digest[i] >> 4];
         out[i * 2 + 1] = hex[digest[i] & 0x0f];
@@ -680,13 +681,20 @@ int instance_nonce(char out[33]) {
     return 0;
 }
 
+bool instance_ipv4_valid(const char *text) {
+    struct in_addr addr;
+
+    return text != NULL && text[0] != '\0' &&
+           inet_pton(AF_INET, text, &addr) == 1;
+}
+
 const char *instance_restore_ip(const char *snapshot_ip,
-                                const ec2_instance_list *list) {
+                                const libaws_ec2_instance_list *list) {
     if (snapshot_ip == NULL || snapshot_ip[0] == '\0' || list == NULL) {
         return "0.0.0.0";
     }
     for (size_t i = 0; i < list->count; i++) {
-        const ec2_instance *instance = &list->items[i];
+        const libaws_ec2_instance *instance = &list->items[i];
 
         if (strcmp(instance->public_ip, snapshot_ip) == 0 &&
             (strcmp(instance->state, "running") == 0 ||
@@ -697,7 +705,7 @@ const char *instance_restore_ip(const char *snapshot_ip,
     return "0.0.0.0";
 }
 
-const ec2_instance *instance_find(const ec2_instance_list *list,
+const libaws_ec2_instance *instance_find(const libaws_ec2_instance_list *list,
                                   const char *instance_id) {
     if (list == NULL || instance_id == NULL) {
         return NULL;

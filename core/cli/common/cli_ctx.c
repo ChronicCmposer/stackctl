@@ -29,7 +29,7 @@ struct cli_ctx {
 static const char *const verb_names[] = {
     "provision", "deploy", "refresh-ami", "launch",
     "terminate", "status", "start",       "stop",
-    "logs",
+    "logs",      "reset-ddns",
 };
 
 int cli_ctx_init(int argc, char **argv, cli_ctx **out) {

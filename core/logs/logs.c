@@ -551,10 +551,10 @@ static int redact_to_bundle(FILE *raw, const char *bundle_path, size_t max_bytes
 /* upload                                                                 */
 /* ---------------------------------------------------------------------- */
 
-static int put_with_retries(logs_put_fn put, s3_client *s3, const char *bucket,
+static int put_with_retries(logs_put_fn put, libaws_s3_client *s3, const char *bucket,
                             const char *key, const void *data, size_t len,
                             const char *content_type) {
-    char etag[S3_ETAG_MAX];
+    char etag[LIBAWS_S3_ETAG_MAX];
     int attempt;
     int rc = EIO;
 
@@ -604,7 +604,7 @@ static int request_is_valid(const logs_request *req) {
 }
 
 int logs_collect(const logs_request *req, logs_ssh_capture_fn capture,
-                 s3_client *s3, logs_put_fn put, logs_result *out) {
+                 libaws_s3_client *s3, logs_put_fn put, logs_result *out) {
     char run_id[LOGS_RUN_ID_MAX];
     char dir[LOGS_PATH_MAX];
     char bundle_path[LOGS_PATH_MAX];
@@ -648,7 +648,7 @@ int logs_collect(const logs_request *req, logs_ssh_capture_fn capture,
         capture = sshc_exec_capture;
     }
     if (put == NULL) {
-        put = s3_put_object;
+        put = libaws_s3_put_object;
     }
     deadline = req->deadline_sec > 0 ? req->deadline_sec : LOGS_DEFAULT_DEADLINE_SEC;
     max_bytes = req->max_bytes > 0 ? req->max_bytes : LOGS_MAX_BUNDLE_BYTES;
@@ -752,7 +752,7 @@ int logs_collect(const logs_request *req, logs_ssh_capture_fn capture,
         return rc == ENOMEM ? rc : 0;
     }
     bundle_bytes = bundle_len;
-    if (s3_sha256_hex(bundle_data, bundle_len, sha256) != 0) {
+    if (libaws_s3_sha256_hex(bundle_data, bundle_len, sha256) != 0) {
         free(bundle_data);
         out->status = LOGS_STATUS_INVALID;
         set_error(out, "cannot hash bundle");

@@ -1354,6 +1354,26 @@ static void check_operator_role_resources(checker *c, const node *root) {
         } else if (!cert_policy_is_conditional(role)) {
             violation(c, "cert-store inline policy must be conditional on the cert bucket module");
         }
+        const node *self_terminate =
+            find_statement_with_condition(role, "ec2:TerminateInstances",
+                                          "ec2:ResourceTag/SelfTerminate");
+        if (self_terminate == NULL) {
+            violation(c, "InstanceRole is missing a SelfTerminate-tag-gated TerminateInstances grant");
+        } else {
+            const node *condition = map_get(self_terminate, "Condition");
+            const node *string_equals = map_get(condition, "StringEquals");
+            const node *project_tag =
+                map_get(string_equals, "ec2:ResourceTag/Project");
+            if (condition == NULL ||
+                !node_scalar_equals(project_tag, "!Ref ProjectName")) {
+                violation(c, "InstanceRole TerminateInstances must be gated on ec2:ResourceTag/Project == !Ref ProjectName");
+            }
+            const node *self_tag =
+                map_get(string_equals, "ec2:ResourceTag/SelfTerminate");
+            if (!node_scalar_equals(self_tag, "true")) {
+                violation(c, "InstanceRole TerminateInstances requires ec2:ResourceTag/SelfTerminate == \"true\"");
+            }
+        }
     }
 
     const node *profile = map_get(resources, "InstanceProfile");
@@ -2871,6 +2891,40 @@ static void check_operator(checker *c, const node *root) {
             violation(c, "CreateTags is not gated by aws:TagKeys");
         }
         check_tag_key_allowlist(c, create_tags);
+    }
+
+    /* Post-launch CreateTags: the operator applies ONLY the SelfTerminate tag
+     * to an already project-tagged instance. It is not a CreateAction grant,
+     * and the tag-key allowlist must be exactly SelfTerminate. */
+    const node *self_terminate_tags =
+        find_statement_with_condition(resources, "ec2:CreateTags",
+                                      "ec2:ResourceTag/Project");
+    if (self_terminate_tags == NULL) {
+        violation(c, "operator is missing the post-launch SelfTerminate CreateTags grant");
+    } else {
+        const node *condition = map_get(self_terminate_tags, "Condition");
+        if (condition == NULL) {
+            violation(c, "SelfTerminate CreateTags is not conditioned on the Project tag");
+        } else {
+            if (node_contains(condition, "ec2:CreateAction")) {
+                violation(c, "SelfTerminate CreateTags must not require ec2:CreateAction");
+            }
+            const node *string_equals = map_get(condition, "StringEquals");
+            if (!node_scalar_equals(
+                    map_get(string_equals, "ec2:ResourceTag/Project"), "!Ref ProjectName")) {
+                violation(c, "SelfTerminate CreateTags must require ec2:ResourceTag/Project == !Ref ProjectName");
+            }
+            if (!node_scalar_equals(
+                    map_get(string_equals, "aws:RequestTag/SelfTerminate"), "true")) {
+                violation(c, "SelfTerminate CreateTags must require aws:RequestTag/SelfTerminate == \"true\"");
+            }
+            const node *for_all = map_get(condition, "ForAllValues:StringEquals");
+            const node *tag_keys = map_get(for_all, "aws:TagKeys");
+            if (tag_keys == NULL || scalar_count(tag_keys) != 1 ||
+                !node_scalar_equals(scalar_at(tag_keys, 0), "SelfTerminate")) {
+                violation(c, "SelfTerminate CreateTags may apply only the SelfTerminate tag key");
+            }
+        }
     }
 
     if (find_statement_with_condition(resources, "iam:PassRole",

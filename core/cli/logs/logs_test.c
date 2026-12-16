@@ -13,7 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "core/cfn/cfn.h"
+#include "libaws/cfn.h"
 #include "core/logs/logs.h"
 #include "core/state/state.h"
 #include "yyjson.h"
@@ -67,7 +67,7 @@ static void copy_str(char *dst, size_t cap, const char *src) {
 }
 
 static int fake_logs_collect(const logs_request *req,
-                             logs_ssh_capture_fn capture, s3_client *s3,
+                             logs_ssh_capture_fn capture, libaws_s3_client *s3,
                              logs_put_fn put, logs_result *out) {
     (void)capture;
     (void)s3;
@@ -103,22 +103,22 @@ static int fake_logs_collect(const logs_request *req,
 
 /* --- fake EC2 ------------------------------------------------------------ */
 
-static ec2_instance fixtures[8];
+static libaws_ec2_instance fixtures[8];
 static size_t fixture_count;
 
-static int fake_describe(ec2_client *client, const ec2_filter *filters,
-                         size_t filter_count, ec2_instance_list *out) {
+static int fake_describe(libaws_ec2_client *client, const libaws_ec2_filter *filters,
+                         size_t filter_count, libaws_ec2_instance_list *out) {
     (void)client;
     (void)filters;
     (void)filter_count;
     out->count = fixture_count;
     out->items = NULL;
     if (fixture_count > 0) {
-        out->items = calloc(fixture_count, sizeof(ec2_instance));
+        out->items = calloc(fixture_count, sizeof(libaws_ec2_instance));
         if (out->items == NULL) {
             return ENOMEM;
         }
-        memcpy(out->items, fixtures, fixture_count * sizeof(ec2_instance));
+        memcpy(out->items, fixtures, fixture_count * sizeof(libaws_ec2_instance));
     }
     return 0;
 }
@@ -127,8 +127,8 @@ static int fake_describe(ec2_client *client, const ec2_filter *filters,
 
 static char g_bucket[128];
 
-static int fake_cfn(cfn_client *client, const char *region,
-                    const char *stack_name, cfn_stack_list *out) {
+static int fake_cfn(libaws_cfn_client *client, const char *region,
+                    const char *stack_name, libaws_cfn_stack_list *out) {
     (void)client;
     (void)region;
     (void)stack_name;
@@ -136,11 +136,11 @@ static int fake_cfn(cfn_client *client, const char *region,
         return ENOENT;
     }
     out->count = 1;
-    out->items = calloc(1, sizeof(cfn_stack));
+    out->items = calloc(1, sizeof(libaws_cfn_stack));
     if (out->items == NULL) {
         return ENOMEM;
     }
-    out->items[0].outputs = calloc(1, sizeof(cfn_output));
+    out->items[0].outputs = calloc(1, sizeof(libaws_cfn_output));
     if (out->items[0].outputs == NULL) {
         free(out->items);
         out->items = NULL;
@@ -178,7 +178,7 @@ static void reset_all(void) {
 }
 
 static void add_instance(const char *id, const char *ip, const char *project) {
-    ec2_instance *item = &fixtures[fixture_count++];
+    libaws_ec2_instance *item = &fixtures[fixture_count++];
 
     memset(item, 0, sizeof *item);
     snprintf(item->instance_id, sizeof item->instance_id, "%s", id);
@@ -206,8 +206,8 @@ static void make_runtime(instance_runtime *rt, instance_services *svc,
              "{\"version\":1,\"sources\":[]}");
 
     memset(svc, 0, sizeof *svc);
-    svc->ec2_describe_instances = fake_describe;
-    svc->cfn_describe_stacks = fake_cfn;
+    svc->libaws_ec2_describe_instances = fake_describe;
+    svc->libaws_cfn_describe_stacks = fake_cfn;
     svc->logs_collect = fake_logs_collect;
 
     instance_runtime_init(rt, &cfg, g_state, svc, json, 0, 0);

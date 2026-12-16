@@ -19,7 +19,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#include "core/s3/s3.h"
+#include "libaws/s3.h"
 #include "core/ssh/ssh.h"
 
 #ifdef __cplusplus
@@ -78,16 +78,16 @@ typedef struct logs_result {
 typedef int (*logs_ssh_capture_fn)(char *const argv[], int timeout_sec,
                                    const sshc_sentinel_spec *sentinel,
                                    int *remote_rc, FILE *stdout_sink);
-typedef int (*logs_put_fn)(s3_client *, const char *bucket, const char *key,
+typedef int (*logs_put_fn)(libaws_s3_client *, const char *bucket, const char *key,
                            const void *data, size_t len, const char *ctype,
-                           char etag_out[S3_ETAG_MAX]);
+                           char etag_out[LIBAWS_S3_ETAG_MAX]);
 
 /*
  * Collect one instance's logs. See CONTRACT §4.1 for the exact sequence.
- * `capture == NULL` uses sshc_exec_capture; `put == NULL` uses s3_put_object.
+ * `capture == NULL` uses sshc_exec_capture; `put == NULL` uses libaws_s3_put_object.
  */
 int logs_collect(const logs_request *req, logs_ssh_capture_fn capture,
-                 s3_client *s3, logs_put_fn put, logs_result *out);
+                 libaws_s3_client *s3, logs_put_fn put, logs_result *out);
 
 /* Fill `out` with the UTC run id `%Y%m%dT%H%M%SZ`. Returns 0. */
 int logs_run_id_now(char out[LOGS_RUN_ID_MAX]);

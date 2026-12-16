@@ -54,9 +54,9 @@ static int g_put_calls;
 static int g_put_fail_all;
 static int g_put_fail_manifest;
 
-static int fake_put(s3_client *client, const char *bucket, const char *key,
+static int fake_put(libaws_s3_client *client, const char *bucket, const char *key,
                     const void *data, size_t len, const char *ctype,
-                    char etag_out[S3_ETAG_MAX]) {
+                    char etag_out[LIBAWS_S3_ETAG_MAX]) {
     (void)client;
     (void)bucket;
     (void)data;
@@ -512,7 +512,7 @@ static int test_success_upload(void) {
                 "password=hunter2\n"
                 "aws_secret_access_key=AKIA&x=1\n");
 
-    CHECK(logs_collect(&req, fake_capture, (s3_client *)0x1, fake_put, &out) == 0);
+    CHECK(logs_collect(&req, fake_capture, (libaws_s3_client *)0x1, fake_put, &out) == 0);
     CHECK(out.status == LOGS_STATUS_OK);
     CHECK(strncmp(out.s3_uri, "s3://my-bucket/logs/proj/us-east-1/i-abc123/", 44) == 0);
     CHECK(out.bytes > 0);
@@ -522,7 +522,7 @@ static int test_success_upload(void) {
     CHECK(strstr(bundle, "password=<redacted>") != NULL);
     CHECK(strstr(bundle, "hunter2") == NULL);
     CHECK(strstr(bundle, "AKIA") == NULL);
-    CHECK(s3_sha256_hex(bundle, len, expected_sha) == 0);
+    CHECK(libaws_s3_sha256_hex(bundle, len, expected_sha) == 0);
     CHECK(strcmp(expected_sha, out.sha256) == 0);
     free(bundle);
     CHECK(g_put_calls == 2);
@@ -634,7 +634,7 @@ static int test_put_failure_local_only(void) {
     g_put_fail_all = 1;
     set_capture("kept locally\n");
 
-    CHECK(logs_collect(&req, fake_capture, (s3_client *)0x1, fake_put, &out) == 0);
+    CHECK(logs_collect(&req, fake_capture, (libaws_s3_client *)0x1, fake_put, &out) == 0);
     CHECK(out.status == LOGS_STATUS_LOCAL_ONLY);
     CHECK(out.s3_uri[0] == '\0');
     CHECK(stat(out.bundle_path, &sb) == 0);
@@ -657,7 +657,7 @@ static int test_manifest_upload_failure(void) {
     g_put_fail_manifest = 1;
     set_capture("bundle uploads fine\n");
 
-    CHECK(logs_collect(&req, fake_capture, (s3_client *)0x1, fake_put, &out) == 0);
+    CHECK(logs_collect(&req, fake_capture, (libaws_s3_client *)0x1, fake_put, &out) == 0);
     CHECK(out.status == LOGS_STATUS_LOCAL_ONLY);
     CHECK(manifest_expect(out.manifest_path, out.run_id, "partial",
                           "upload failed") == 0);

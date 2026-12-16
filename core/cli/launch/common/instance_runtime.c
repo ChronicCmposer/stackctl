@@ -157,10 +157,10 @@ int instance_identity_guard(instance_runtime *rt) {
         return CLI_EXIT_USAGE;
     }
     /* Mirrors provision/status: without the seam the guard is not exercised. */
-    if (rt->svc.iam_get_caller_identity == NULL) {
+    if (rt->svc.libaws_iam_get_caller_identity == NULL) {
         return CLI_EXIT_OK;
     }
-    rc = rt->svc.iam_get_caller_identity(rt->svc.aws, NULL, &arn, NULL);
+    rc = rt->svc.libaws_iam_get_caller_identity(rt->svc.aws, NULL, &arn, NULL);
     if (rc != 0) {
         free(arn);
         return instance_fail(rt, CLI_EXIT_AWS,

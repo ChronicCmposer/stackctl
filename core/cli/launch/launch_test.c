@@ -78,7 +78,7 @@ static int calls_named(const char *name) {
 
 /* --- scenario ------------------------------------------------------------ */
 
-static ec2_instance fixtures[8];
+static libaws_ec2_instance fixtures[8];
 static size_t fixture_count;
 static int stack_present = 1;
 static char record_ip[64];
@@ -116,6 +116,12 @@ static char last_ssh_argv[64][4096];
 static size_t last_ssh_argc;
 static char last_terminated[8][24];
 static size_t last_terminated_count;
+static char last_tagged_id[64];
+static char last_tag_key[LIBAWS_EC2_TAG_KEY_MAX];
+static char last_tag_value[LIBAWS_EC2_TAG_VALUE_MAX];
+static size_t last_tag_count;
+static int tag_calls;
+static int tag_fail;
 
 static char identity_arn[256];
 static int identity_fail;
@@ -175,8 +181,8 @@ static void ensure_identity_file(void) {
     }
 }
 
-static int fake_describe_stacks(cfn_client *client, const char *region,
-                                const char *name, cfn_stack_list *out) {
+static int fake_describe_stacks(libaws_cfn_client *client, const char *region,
+                                const char *name, libaws_cfn_stack_list *out) {
     (void)client;
     (void)region;
     (void)name;
@@ -185,17 +191,17 @@ static int fake_describe_stacks(cfn_client *client, const char *region,
         return ENOENT;
     }
     memset(out, 0, sizeof *out);
-    out->items = calloc(1, sizeof(cfn_stack));
+    out->items = calloc(1, sizeof(libaws_cfn_stack));
     if (out->items == NULL) {
         return ENOMEM;
     }
     out->count = 1;
     snprintf(out->items[0].stack_name, sizeof out->items[0].stack_name, "%s",
              "demo-infra");
-    out->items[0].status = CFN_STACK_STATUS_CREATE_COMPLETE;
-    out->items[0].tags = calloc(2, sizeof(cfn_tag));
-    out->items[0].parameters = calloc(2, sizeof(cfn_parameter));
-    out->items[0].outputs = calloc(6, sizeof(cfn_output));
+    out->items[0].status = LIBAWS_CFN_STACK_STATUS_CREATE_COMPLETE;
+    out->items[0].tags = calloc(2, sizeof(libaws_cfn_tag));
+    out->items[0].parameters = calloc(2, sizeof(libaws_cfn_parameter));
+    out->items[0].outputs = calloc(6, sizeof(libaws_cfn_output));
     if (out->items[0].tags == NULL || out->items[0].parameters == NULL ||
         out->items[0].outputs == NULL) {
         return ENOMEM;
@@ -203,14 +209,14 @@ static int fake_describe_stacks(cfn_client *client, const char *region,
     snprintf(out->items[0].tags[1].key, sizeof out->items[0].tags[1].key, "%s",
              "stackctl:release-sha");
     {
-        char digest[S3_SHA256_HEX_LEN] = {0};
+        char digest[LIBAWS_S3_SHA256_HEX_LEN] = {0};
 
         if (manifest_sha_override[0] != '\0') {
             snprintf(out->items[0].tags[1].value,
                      sizeof out->items[0].tags[1].value, "%s",
                      manifest_sha_override);
         } else {
-            (void)s3_sha256_hex(g_manifest, strlen(g_manifest), digest);
+            (void)libaws_s3_sha256_hex(g_manifest, strlen(g_manifest), digest);
             snprintf(out->items[0].tags[1].value,
                      sizeof out->items[0].tags[1].value, "%s", digest);
         }
@@ -267,8 +273,8 @@ static int fake_describe_stacks(cfn_client *client, const char *region,
     return 0;
 }
 
-static int fake_describe_instances(ec2_client *client, const ec2_filter *filters,
-                                   size_t filter_count, ec2_instance_list *out) {
+static int fake_describe_instances(libaws_ec2_client *client, const libaws_ec2_filter *filters,
+                                   size_t filter_count, libaws_ec2_instance_list *out) {
     (void)client;
     (void)filters;
     (void)filter_count;
@@ -276,24 +282,24 @@ static int fake_describe_instances(ec2_client *client, const ec2_filter *filters
     out->count = fixture_count;
     out->items = NULL;
     if (fixture_count > 0) {
-        out->items = calloc(fixture_count, sizeof(ec2_instance));
+        out->items = calloc(fixture_count, sizeof(libaws_ec2_instance));
         if (out->items == NULL) {
             return ENOMEM;
         }
-        memcpy(out->items, fixtures, fixture_count * sizeof(ec2_instance));
+        memcpy(out->items, fixtures, fixture_count * sizeof(libaws_ec2_instance));
     }
     return 0;
 }
 
-static int fake_describe_images(ec2_client *client, const char *const *ids,
-                                size_t count, ec2_image_list *out) {
+static int fake_describe_images(libaws_ec2_client *client, const char *const *ids,
+                                size_t count, libaws_ec2_image_list *out) {
     (void)client;
     memset(out, 0, sizeof *out);
     if (count > 0 && missing_ami[0] != '\0' &&
         strcmp(ids[0], missing_ami) == 0) {
         return 0;
     }
-    out->items = calloc(1, sizeof(ec2_image));
+    out->items = calloc(1, sizeof(libaws_ec2_image));
     if (out->items == NULL) {
         return ENOMEM;
     }
@@ -307,12 +313,12 @@ static int fake_describe_images(ec2_client *client, const char *const *ids,
     return 0;
 }
 
-static int fake_run(ec2_client *client, const ec2_run_spec *spec,
-                    ec2_run_result *out) {
+static int fake_run(libaws_ec2_client *client, const libaws_ec2_run_spec *spec,
+                    libaws_ec2_run_result *out) {
     (void)client;
     log_call("run_instances");
     if (run_fail) {
-        return EC2_ERR_AWS_API;
+        return LIBAWS_EC2_ERR_AWS_API;
     }
     run_called = 1;
     memset(&last_run, 0, sizeof last_run);
@@ -342,8 +348,8 @@ static int fake_run(ec2_client *client, const ec2_run_spec *spec,
     return 0;
 }
 
-static int fake_wait_running(ec2_client *client, const char *instance_id,
-                             int attempts, int interval, ec2_instance *out,
+static int fake_wait_running(libaws_ec2_client *client, const char *instance_id,
+                             int attempts, int interval, libaws_ec2_instance *out,
                              int *timed_out) {
     (void)client;
     (void)instance_id;
@@ -363,21 +369,42 @@ static int fake_wait_running(ec2_client *client, const char *instance_id,
     return 0;
 }
 
-static int fake_terminate(ec2_client *client, const char *const *ids,
-                          size_t id_count, ec2_terminate_result *out) {
+static int fake_terminate(libaws_ec2_client *client, const char *const *ids,
+                          size_t id_count, int dry_run, libaws_ec2_terminate_result *out) {
     (void)client;
+    (void)dry_run;
     log_call("terminate_instances");
     last_terminated_count = 0;
     for (size_t i = 0; i < id_count && i < 8; i++) {
         snprintf(last_terminated[i], sizeof last_terminated[i], "%s", ids[i]);
         last_terminated_count++;
     }
-    out->items = calloc(id_count, sizeof(ec2_terminate_entry));
+    out->items = calloc(id_count, sizeof(libaws_ec2_terminate_entry));
     out->count = id_count;
     return out->items != NULL ? 0 : ENOMEM;
 }
 
-static int fake_wait_terminated(ec2_client *client, const char *const *ids,
+static int fake_tag(libaws_ec2_client *client, const char *const *ids,
+                    size_t id_count, const libaws_ec2_tag *tags,
+                    size_t tag_count) {
+    (void)client;
+    log_call("tag_instances");
+    tag_calls++;
+    memset(last_tagged_id, 0, sizeof last_tagged_id);
+    memset(last_tag_key, 0, sizeof last_tag_key);
+    memset(last_tag_value, 0, sizeof last_tag_value);
+    last_tag_count = tag_count;
+    if (id_count > 0) {
+        snprintf(last_tagged_id, sizeof last_tagged_id, "%s", ids[0]);
+    }
+    if (tag_count > 0 && tags != NULL) {
+        snprintf(last_tag_key, sizeof last_tag_key, "%s", tags[0].key);
+        snprintf(last_tag_value, sizeof last_tag_value, "%s", tags[0].value);
+    }
+    return tag_fail ? LIBAWS_EC2_ERR_AWS_API : 0;
+}
+
+static int fake_wait_terminated(libaws_ec2_client *client, const char *const *ids,
                                 size_t id_count, int attempts, int interval,
                                 int *timed_out) {
     (void)client;
@@ -390,12 +417,12 @@ static int fake_wait_terminated(ec2_client *client, const char *const *ids,
     return 0;
 }
 
-static int fake_s3_get(s3_client *client, const char *bucket, const char *key,
+static int fake_s3_get(libaws_s3_client *client, const char *bucket, const char *key,
                        char **data_out, size_t *len_out) {
     (void)client;
     (void)bucket;
     (void)key;
-    log_call("s3_get_object");
+    log_call("libaws_s3_get_object");
     s3_get_calls++;
     *data_out = strdup(g_manifest);
     if (*data_out == NULL) {
@@ -405,7 +432,7 @@ static int fake_s3_get(s3_client *client, const char *bucket, const char *key,
     return 0;
 }
 
-static int fake_console(ec2_client *client, const char *instance_id,
+static int fake_console(libaws_ec2_client *client, const char *instance_id,
                         char **output) {
     (void)client;
     (void)instance_id;
@@ -552,7 +579,7 @@ static int fake_scp(char *const argv[], int timeout,
     return 0;
 }
 
-static int fake_identity(aws_ctx *ctx, char **account, char **arn,
+static int fake_identity(libaws_ctx *ctx, char **account, char **arn,
                          char **user_id) {
     (void)ctx;
     if (account != NULL) {
@@ -569,8 +596,8 @@ static int fake_identity(aws_ctx *ctx, char **account, char **arn,
     return *arn != NULL ? 0 : ENOMEM;
 }
 
-static int fake_ssm(ssm_client *client, const char *name, int decrypt,
-                    ssm_parameter *out) {
+static int fake_ssm(libaws_ssm_client *client, const char *name, int decrypt,
+                    libaws_ssm_parameter *out) {
     (void)client;
     (void)decrypt;
     log_call("ssm");
@@ -621,7 +648,7 @@ static int fake_ddns(const char *host, const char *domain, const char *password,
 }
 
 static int fake_logs_collect(const logs_request *req,
-                            logs_ssh_capture_fn capture, s3_client *s3,
+                            logs_ssh_capture_fn capture, libaws_s3_client *s3,
                             logs_put_fn put, logs_result *out) {
     (void)capture;
     (void)s3;
@@ -679,6 +706,12 @@ static void reset_all(void) {
     last_ssh_argc = 0;
     memset(last_terminated, 0, sizeof last_terminated);
     last_terminated_count = 0;
+    memset(last_tagged_id, 0, sizeof last_tagged_id);
+    memset(last_tag_key, 0, sizeof last_tag_key);
+    memset(last_tag_value, 0, sizeof last_tag_value);
+    last_tag_count = 0;
+    tag_calls = 0;
+    tag_fail = 0;
     memset(&last_run, 0, sizeof last_run);
     memset(g_console_override, 0, sizeof g_console_override);
     g_manifest = DEFAULT_MANIFEST;
@@ -725,7 +758,7 @@ static void reset_all(void) {
 
 static void add_instance(const char *id, const char *state, const char *ip,
                          const char *nonce) {
-    ec2_instance *item = &fixtures[fixture_count++];
+    libaws_ec2_instance *item = &fixtures[fixture_count++];
 
     memset(item, 0, sizeof *item);
     snprintf(item->instance_id, sizeof item->instance_id, "%s", id);
@@ -767,22 +800,23 @@ static void make_runtime(instance_runtime *rt, instance_services *svc) {
     snprintf(cfg.bucket_modules, sizeof cfg.bucket_modules, "%s", "artifact");
 
     memset(svc, 0, sizeof *svc);
-    svc->cfn_describe_stacks = fake_describe_stacks;
-    svc->ec2_describe_instances = fake_describe_instances;
-    svc->ec2_describe_images = fake_describe_images;
-    svc->ec2_run_instances = fake_run;
+    svc->libaws_cfn_describe_stacks = fake_describe_stacks;
+    svc->libaws_ec2_describe_instances = fake_describe_instances;
+    svc->libaws_ec2_describe_images = fake_describe_images;
+    svc->libaws_ec2_run_instances = fake_run;
     svc->ec2_wait_running = fake_wait_running;
-    svc->ec2_terminate_instances = fake_terminate;
-    svc->ec2_wait_terminated = fake_wait_terminated;
-    svc->ec2_get_console_output = fake_console;
+    svc->libaws_ec2_terminate_instances = fake_terminate;
+    svc->libaws_ec2_tag_instances = fake_tag;
+    svc->libaws_ec2_wait_terminated = fake_wait_terminated;
+    svc->libaws_ec2_get_console_output = fake_console;
     svc->keyscan = fake_keyscan;
     svc->tool_available = fake_tool_available;
     svc->kh_pin = fake_pin;
     svc->ssh_exec = fake_ssh;
     svc->scp_exec = fake_scp;
-    svc->iam_get_caller_identity = fake_identity;
-    svc->ssm_get_parameter = fake_ssm;
-    svc->s3_get_object = fake_s3_get;
+    svc->libaws_iam_get_caller_identity = fake_identity;
+    svc->libaws_ssm_get_parameter = fake_ssm;
+    svc->libaws_s3_get_object = fake_s3_get;
     svc->dns_record_exists = fake_dns_record_exists;
     svc->dns_a_record = fake_dns;
     svc->ddns_update = fake_ddns;
@@ -1182,6 +1216,15 @@ static void test_happy_path_orchestration(void) {
     CHECK(last_run.spot == 1, "SPOT_DEFAULT=true -> spot launch");
     CHECK(called_before("run_instances", "wait_running"),
           "run before the ready waiter");
+    CHECK(called_before("run_instances", "tag_instances"),
+          "SelfTerminate tag after RunInstances");
+    CHECK(called_before("tag_instances", "wait_running"),
+          "SelfTerminate tag before the ready waiter");
+    CHECK(strcmp(last_tagged_id, "i-new") == 0,
+          "SelfTerminate tag targets the new instance id");
+    CHECK(last_tag_count == 1 && strcmp(last_tag_key, "SelfTerminate") == 0 &&
+              strcmp(last_tag_value, "true") == 0,
+          "tag is exactly SelfTerminate=true");
     CHECK(called_before("wait_running", "ddns_update"),
           "IP waiter before DDNS update");
     CHECK(called_before("ddns_update", "ssh_exec"),
@@ -1243,6 +1286,29 @@ static void test_run_instances_error_is_exit2(void) {
     CHECK(rc == CLI_EXIT_AWS, "RunInstances AWS error is exit 2");
     CHECK(!called_before("terminate_instances", "run_instances"),
           "nothing to terminate when RunInstances failed");
+    free_runtime(&rt);
+}
+
+static void test_tag_failure_terminates_and_is_exit2(void) {
+    instance_runtime rt;
+    instance_services svc;
+    launch_options opts = default_options();
+    int rc;
+
+    reset_all();
+    make_runtime(&rt, &svc);
+    snprintf(record_ip, sizeof record_ip, "%s", "0.0.0.0");
+    tag_fail = 1;
+
+    rc = launch_execute(&rt, &opts);
+
+    CHECK(rc == CLI_EXIT_AWS, "CreateTags AWS error is exit 2");
+    CHECK(tag_calls == 1, "tag was attempted once");
+    CHECK(called_before("tag_instances", "terminate_instances"),
+          "tag failure triggers launch cleanup termination");
+    CHECK(terminated("i-new"), "instance is terminated on tag failure");
+    CHECK(!called_before("tag_instances", "wait_running"),
+          "waiter does not run after tag failure");
     free_runtime(&rt);
 }
 
@@ -1828,7 +1894,7 @@ static void test_manifest_selection_honors_variant(void) {
               strstr(last_ssh_argv[last_ssh_argc - 1],
                      "STACKCTL_VARIANT='c'") != NULL,
           "STACKCTL_VARIANT is non-empty and honours --variant");
-    CHECK(called_before("s3_get_object", "run_instances"),
+    CHECK(called_before("libaws_s3_get_object", "run_instances"),
           "manifest is resolved before any instance spend");
     free_runtime(&rt);
 }
@@ -2429,6 +2495,7 @@ int main(void) {
     test_no_spot_override();
     test_keep_old_skips_replacement();
     test_run_instances_error_is_exit2();
+    test_tag_failure_terminates_and_is_exit2();
     test_ssh_transport_failure_is_exit7_and_terminates();
     test_ssh_auth_failure_leads_with_key_hint();
     test_ssh_error_is_exit7_with_hint();

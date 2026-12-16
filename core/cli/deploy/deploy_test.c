@@ -8,10 +8,10 @@
 
 #include "deploy_internal.h"
 
-#include "aws_internal.h"
-#include "core/s3/s3_internal.h"
+#include "libaws/internal/s3_internal.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,7 +98,7 @@ typedef struct fake {
     char available_releases[256];
 
     int stack_present;
-    cfn_stack_status status;
+    libaws_cfn_stack_status status;
     int describe_rc;
     int create_rc;
     int wait_cs_rc;
@@ -439,21 +439,21 @@ static int fake_read_template_path(void *ud, const char *path,
     return 0;
 }
 
-static int fake_aws_init(void *ud, const char *profile, aws_ctx **out) {
+static int fake_aws_init(void *ud, const char *profile, libaws_ctx **out) {
     fake *f = ud;
 
     (void)profile;
     trace(f, TRACE_AWS_INIT);
-    *out = (aws_ctx *)f;
+    *out = (libaws_ctx *)f;
     return 0;
 }
 
-static void fake_aws_free(void *ud, aws_ctx *aws) {
+static void fake_aws_free(void *ud, libaws_ctx *aws) {
     (void)ud;
     (void)aws;
 }
 
-static int fake_assert_identity(void *ud, aws_ctx *aws, const char *project) {
+static int fake_assert_identity(void *ud, libaws_ctx *aws, const char *project) {
     fake *f = ud;
 
     (void)aws;
@@ -463,22 +463,22 @@ static int fake_assert_identity(void *ud, aws_ctx *aws, const char *project) {
     return f->identity_rc;
 }
 
-static int fake_cfn_create(void *ud, aws_ctx *aws, cfn_client **out) {
+static int fake_cfn_create(void *ud, libaws_ctx *aws, libaws_cfn_client **out) {
     fake *f = ud;
 
     (void)aws;
     trace(f, TRACE_CFN_CREATE);
-    *out = (cfn_client *)f;
+    *out = (libaws_cfn_client *)f;
     return 0;
 }
 
-static void fake_cfn_destroy(void *ud, cfn_client *client) {
+static void fake_cfn_destroy(void *ud, libaws_cfn_client *client) {
     (void)ud;
     (void)client;
 }
 
-static int fake_describe(void *ud, cfn_client *client, const char *region,
-                         const char *stack_name, cfn_stack_list *out) {
+static int fake_describe(void *ud, libaws_cfn_client *client, const char *region,
+                         const char *stack_name, libaws_cfn_stack_list *out) {
     fake *f = ud;
 
     (void)client;
@@ -521,7 +521,7 @@ static int fake_describe(void *ud, cfn_client *client, const char *region,
     return 0;
 }
 
-static void fake_stack_list_free(void *ud, cfn_stack_list *list) {
+static void fake_stack_list_free(void *ud, libaws_cfn_stack_list *list) {
     (void)ud;
     if (list != NULL) {
         for (size_t i = 0; i < list->count; i++) {
@@ -533,9 +533,9 @@ static void fake_stack_list_free(void *ud, cfn_stack_list *list) {
     }
 }
 
-static int fake_create_cs(void *ud, cfn_client *client, const char *region,
-                          const cfn_change_set_spec *spec,
-                          cfn_change_set_result *out) {
+static int fake_create_cs(void *ud, libaws_cfn_client *client, const char *region,
+                          const libaws_cfn_change_set_spec *spec,
+                          libaws_cfn_change_set_result *out) {
     fake *f = ud;
 
     (void)client;
@@ -561,7 +561,7 @@ static int fake_create_cs(void *ud, cfn_client *client, const char *region,
                  spec->tags[i].value);
     }
 
-    if (spec->type == CFN_CHANGE_SET_TYPE_CREATE) {
+    if (spec->type == LIBAWS_CFN_CHANGE_SET_TYPE_CREATE) {
         f->create_param_count = spec->parameter_count;
         for (size_t i = 0; i < spec->parameter_count && i < 48; i++) {
             snprintf(f->create_params[i], sizeof(f->create_params[i]), "%s",
@@ -586,7 +586,7 @@ static int fake_create_cs(void *ud, cfn_client *client, const char *region,
     return f->create_rc;
 }
 
-static int fake_wait_cs(void *ud, cfn_client *client, const char *region,
+static int fake_wait_cs(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack, const char *cs, int attempts,
                         int interval, int *timed_out, int *no_changes) {
     fake *f = ud;
@@ -605,9 +605,9 @@ static int fake_wait_cs(void *ud, cfn_client *client, const char *region,
     return f->wait_cs_rc;
 }
 
-static int fake_desc_cs(void *ud, cfn_client *client, const char *region,
+static int fake_desc_cs(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack, const char *cs,
-                        cfn_change_set *out) {
+                        libaws_cfn_change_set *out) {
     fake *f = ud;
 
     (void)client;
@@ -616,16 +616,16 @@ static int fake_desc_cs(void *ud, cfn_client *client, const char *region,
     (void)cs;
     trace(f, TRACE_DESC_CS);
     out->change_count = (size_t)f->change_count;
-    out->execution_status = CFN_CHANGE_SET_EXECUTION_AVAILABLE;
+    out->execution_status = LIBAWS_CFN_CHANGE_SET_EXECUTION_AVAILABLE;
     return f->describe_cs_rc;
 }
 
-static void fake_change_set_free(void *ud, cfn_change_set *cs) {
+static void fake_change_set_free(void *ud, libaws_cfn_change_set *cs) {
     (void)ud;
     (void)cs;
 }
 
-static int fake_execute(void *ud, cfn_client *client, const char *region,
+static int fake_execute(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack, const char *cs) {
     fake *f = ud;
 
@@ -638,7 +638,7 @@ static int fake_execute(void *ud, cfn_client *client, const char *region,
     return f->execute_rc;
 }
 
-static int fake_delete_cs(void *ud, cfn_client *client, const char *region,
+static int fake_delete_cs(void *ud, libaws_cfn_client *client, const char *region,
                           const char *stack, const char *cs) {
     fake *f = ud;
 
@@ -651,8 +651,8 @@ static int fake_delete_cs(void *ud, cfn_client *client, const char *region,
     return f->delete_cs_rc;
 }
 
-static int fake_wait_stack(void *ud, cfn_client *client, const char *region,
-                           const char *stack, cfn_wait_operation op,
+static int fake_wait_stack(void *ud, libaws_cfn_client *client, const char *region,
+                           const char *stack, libaws_cfn_wait_operation op,
                            int attempts, int interval, int *timed_out) {
     fake *f = ud;
 
@@ -668,7 +668,7 @@ static int fake_wait_stack(void *ud, cfn_client *client, const char *region,
     return f->wait_stack_rc;
 }
 
-static int fake_delete_stack(void *ud, cfn_client *client, const char *region,
+static int fake_delete_stack(void *ud, libaws_cfn_client *client, const char *region,
                              const char *stack) {
     fake *f = ud;
 
@@ -717,8 +717,8 @@ typedef struct publish_transport {
     int puts;
 } publish_transport;
 
-static int publish_transport_send(void *ud, const aws_req *req,
-                                  aws_resp *resp) {
+static int publish_transport_send(void *ud, const libaws_req *req,
+                                  libaws_resp *resp) {
     publish_transport *t = ud;
 
     resp->status = 200;
@@ -1139,7 +1139,7 @@ static void test_in_progress_stack_is_aws(void) {
     fixture_init(&fx);
     cfg = load_config(&fx);
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_UPDATE_IN_PROGRESS;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_IN_PROGRESS;
     env = make_env(&f, cfg, &fx);
     CHECK(deploy_run(&env) == CLI_EXIT_AWS, "in-progress stack exits 2");
     CHECK(f.executed == 0, "nothing executed");
@@ -1148,15 +1148,15 @@ static void test_in_progress_stack_is_aws(void) {
 
 static void test_stack_state_recovery_guidance(void) {
     struct {
-        cfn_stack_status status;
+        libaws_cfn_stack_status status;
         const char *needle;
         const char *label;
     } cases[] = {
-        {CFN_STACK_STATUS_ROLLBACK_COMPLETE, "delete the stack",
+        {LIBAWS_CFN_STACK_STATUS_ROLLBACK_COMPLETE, "delete the stack",
          "ROLLBACK_COMPLETE names the delete-stack recovery"},
-        {CFN_STACK_STATUS_UPDATE_ROLLBACK_FAILED, "continue-update-rollback",
+        {LIBAWS_CFN_STACK_STATUS_UPDATE_ROLLBACK_FAILED, "continue-update-rollback",
          "UPDATE_ROLLBACK_FAILED names continue-update-rollback"},
-        {CFN_STACK_STATUS_DELETE_FAILED, "DELETE_FAILED",
+        {LIBAWS_CFN_STACK_STATUS_DELETE_FAILED, "DELETE_FAILED",
          "DELETE_FAILED names the failed stack state"},
     };
 
@@ -1261,7 +1261,7 @@ static void test_first_deploy_bootstraps_then_records(void) {
           "bootstrap change set keeps the pinned AmiId");
 
     /* Recording UPDATE carries the release identity and tags. */
-    CHECK(f.last_type == CFN_CHANGE_SET_TYPE_UPDATE, "record change set is UPDATE");
+    CHECK(f.last_type == LIBAWS_CFN_CHANGE_SET_TYPE_UPDATE, "record change set is UPDATE");
     CHECK(params_contain(f.update_params, f.update_param_count, "ReleaseTag",
                          &release_tag_value, f.update_param_values) &&
               release_tag_value != NULL &&
@@ -1286,11 +1286,11 @@ static void test_update_tags_release_identity(void) {
     fixture_init(&fx);
     cfg = load_config(&fx);
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
     f.rel_exists = 1;
     env = make_env(&f, cfg, &fx);
     CHECK(deploy_run(&env) == CLI_EXIT_OK, "existing release update succeeds");
-    CHECK(f.last_type == CFN_CHANGE_SET_TYPE_UPDATE, "UPDATE change set");
+    CHECK(f.last_type == LIBAWS_CFN_CHANGE_SET_TYPE_UPDATE, "UPDATE change set");
     check_release_tags(&f, "v1.2.3", f.verify_sha);
     config_free(cfg);
 }
@@ -1304,7 +1304,7 @@ static void test_rollback_existing_tag_skips_gates_and_publish(void) {
     fixture_init(&fx);
     cfg = load_config(&fx);
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
     f.rel_exists = 1;
     env = make_env(&f, cfg, &fx);
     env.tag_arg = "v1.0.0";
@@ -1384,7 +1384,7 @@ static void test_publish_local_failure_is_freshness(void) {
     fixture_init(&fx);
     cfg = load_config(&fx);
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
     f.change_count = 1;
     f.publish_rc = DEPLOY_PUBLISH_LOCAL_ERROR;
     env = make_env(&f, cfg, &fx);
@@ -1439,7 +1439,7 @@ static void test_empty_change_set_skips_execute(void) {
     fixture_init(&fx);
     cfg = load_config(&fx);
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
     f.rel_exists = 1;
     env = make_env(&f, cfg, &fx);
     f.change_count = 0;
@@ -1462,7 +1462,7 @@ static void test_no_changes_redeploy_is_success(void) {
     fixture_init(&fx);
     cfg = load_config(&fx);
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
     f.rel_exists = 1;
     f.wait_cs_no_changes = 1;
     f.change_count = 0;
@@ -1808,7 +1808,7 @@ static void test_idempotent_redeploy_uses_existing_release(void) {
     f.verified_count = 0;
     f.rel_exists = 1;
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
     f.change_count = 0;
     cfg = load_config(&fx);
     env = make_env(&f, cfg, &fx);
@@ -2121,15 +2121,15 @@ static void test_live_instance_count_queried(void) {
     config_free(cfg);
 }
 
-static void put_param(cfn_parameter *p, const char *key, const char *value) {
+static void put_param(libaws_cfn_parameter *p, const char *key, const char *value) {
     snprintf(p->key, sizeof(p->key), "%s", key);
     snprintf(p->value, sizeof(p->value), "%s", value);
 }
 
 static void test_param_diff_listing(void) {
-    cfn_parameter old_params[3] = {0};
-    cfn_parameter new_params[3] = {0};
-    cfn_stack current = {0};
+    libaws_cfn_parameter old_params[3] = {0};
+    libaws_cfn_parameter new_params[3] = {0};
+    libaws_cfn_stack current = {0};
     char buf[1024];
     size_t got;
     size_t diffs;
@@ -2187,7 +2187,7 @@ static void test_json_preview_has_structured_param_diff(void) {
     fixture_init(&fx);
     cfg = load_config(&fx);
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
     f.rel_exists = 1;
     f.change_count = 2;
     f.old_param_count = 2;
@@ -2435,11 +2435,19 @@ static char *make_credentials_home(void) {
     return home;
 }
 
+
+static int abort_wait_probe(libaws_ctx *ctx, void *ud, int *done) {
+    (void)ctx;
+    (void)ud;
+    *done = 1;
+    return 0;
+}
+
 static void test_prod_aws_init_installs_abort_hook(void) {
     char *home = make_credentials_home();
     const char *saved_home = getenv("HOME");
     char *saved = saved_home != NULL ? strdup(saved_home) : NULL;
-    aws_ctx *aws = NULL;
+    libaws_ctx *aws = NULL;
     int rc;
 
     CHECK(setenv("HOME", home, 1) == 0, "HOME points at fake credentials");
@@ -2447,12 +2455,21 @@ static void test_prod_aws_init_installs_abort_hook(void) {
     CHECK(rc == 0, "production aws_init succeeds");
     if (rc == 0) {
         CHECK(aws != NULL, "production aws_init returns a client");
-        CHECK(aws != NULL && aws->abort_fn == cli_abort_check,
-              "production aws_init installs the CLI abort hook");
-        CHECK(aws != NULL && aws->abort_ud == NULL,
-              "abort hook has no user data");
+        {
+            int timed_out = 0;
+            cli_signal_test_reset();
+            cli_signal_test_fire(2);
+            CHECK(libaws_wait(aws, abort_wait_probe, NULL, 1, 0,
+                              &timed_out) == EINTR,
+                  "production client honors the CLI abort hook");
+            cli_signal_test_reset();
+            timed_out = 0;
+            CHECK(libaws_wait(aws, abort_wait_probe, NULL, 1, 0,
+                              &timed_out) == 0 && timed_out == 0,
+                  "production client waits normally without a signal");
+        }
     }
-    aws_free(aws);
+    libaws_ctx_destroy(aws);
     if (saved != NULL) {
         CHECK(setenv("HOME", saved, 1) == 0, "HOME restored");
         free(saved);
@@ -2697,8 +2714,8 @@ static void test_rollback_missing_lists_available_releases(void) {
 
 /* F15: only manifest-bearing release prefixes are listed. */
 static void test_collect_release_tags_needs_manifest(void) {
-    s3_object_list listing = {0};
-    s3_object_info items[4] = {0};
+    libaws_s3_object_list listing = {0};
+    libaws_s3_object_info items[4] = {0};
     char tags[256] = {0};
 
     items[0].key = "releases/v1.0.0/release-manifest.txt";
@@ -3088,7 +3105,7 @@ static void test_prod_cquery_resolves_paths_against_repo_root(void) {
     char *paths = NULL;
     char sha[65] = {0};
     publish_transport t = {0};
-    s3_client *client = NULL;
+    libaws_s3_client *client = NULL;
     FILE *err = NULL;
     int rc;
 
@@ -3128,7 +3145,7 @@ static void test_prod_cquery_resolves_paths_against_repo_root(void) {
 
     err = tmpfile();
     CHECK(err != NULL, "cquery resolve stderr capture opens");
-    CHECK(s3_client_init_with_transport(&client, "us-east-1",
+    CHECK(libaws_s3_client_init_with_transport(&client, "us-east-1",
                                         publish_transport_send, &t) == 0,
           "cquery resolve fake S3 client initializes");
     if (paths != NULL && err != NULL && client != NULL) {
@@ -3141,7 +3158,7 @@ static void test_prod_cquery_resolves_paths_against_repo_root(void) {
               "publish uploads sidecar, object, and manifest for both "
               "artifacts");
     }
-    s3_client_free(client);
+    libaws_s3_client_free(client);
     if (err != NULL) {
         fclose(err);
     }
@@ -3242,7 +3259,7 @@ static void test_cquery_expr(void) {
 /* Fix 1: every publish failure names the operation/key and the errno class. */
 static void test_publish_failure_is_diagnostic(void) {
     publish_transport t = {.fail_key = "fail.bin"};
-    s3_client *client = NULL;
+    libaws_s3_client *client = NULL;
     FILE *err;
     char dir[] = "/tmp/stackctl-pub-XXXXXX";
     char ok_path[PATH_MAX];
@@ -3262,7 +3279,7 @@ static void test_publish_failure_is_diagnostic(void) {
 
     err = tmpfile();
     CHECK(err != NULL, "publish stderr capture opens");
-    CHECK(s3_client_init_with_transport(&client, "us-east-1",
+    CHECK(libaws_s3_client_init_with_transport(&client, "us-east-1",
                                         publish_transport_send, &t) == 0,
           "fake S3 client initializes");
     if (err != NULL && client != NULL) {
@@ -3281,7 +3298,7 @@ static void test_publish_failure_is_diagnostic(void) {
         CHECK(strstr(captured, "releases/v9.9.9/") != NULL,
               "publish diagnostic includes the release prefix");
     }
-    s3_client_free(client);
+    libaws_s3_client_free(client);
     if (err != NULL) {
         fclose(err);
     }
@@ -3316,7 +3333,7 @@ static void test_bootstrap_publish_failure_self_heals(void) {
 
     /* The failed run left the stack in place; a re-run takes UPDATE. */
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
     f.rel_exists = 0;
     f.publish_rc = 0;
     f.published_count = 0;
@@ -3334,7 +3351,7 @@ static void test_bootstrap_publish_failure_self_heals(void) {
           "a single recording change set");
     CHECK(trace_index(&f, TRACE_PUBLISH) < trace_index(&f, TRACE_CREATE_CS),
           "UPDATE path publishes before recording");
-    CHECK(f.last_type == CFN_CHANGE_SET_TYPE_UPDATE, "recording is UPDATE");
+    CHECK(f.last_type == LIBAWS_CFN_CHANGE_SET_TYPE_UPDATE, "recording is UPDATE");
     check_release_tags(&f, "v1.2.3", f.publish_sha);
     config_free(cfg);
 }
@@ -3392,7 +3409,7 @@ static void test_existing_deploy_rejects_empty_artifact_set(void) {
     fixture_init(&fx);
     cfg = load_config(&fx);
     f.stack_present = 1;
-    f.status = CFN_STACK_STATUS_UPDATE_COMPLETE;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
     f.change_count = 1;
     f.preflight_publish_rc = CLI_EXIT_FRESHNESS;
     env = make_env(&f, cfg, &fx);

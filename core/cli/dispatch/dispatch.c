@@ -3,7 +3,7 @@
  *
  * This is the only place that knows the frozen verb table. It turns a raw
  * command line into either top-level help/version output (no project needed) or
- * a `cli_ctx` handed to one of the nine wave-4 entry points, and maps the
+ * a `cli_ctx` handed to one of the ten verb entry points, and maps the
  * result onto the frozen exit-code contract. Diagnostics go to stderr; stdout
  * carries verb output, help and the version line only.
  */
@@ -19,6 +19,7 @@
 
 #include "core/cli/launch/launch_internal.h"
 #include "core/cli/logs/logs_internal.h"
+#include "core/cli/reset_ddns/reset_ddns_internal.h"
 #include "core/cli/startstop/startstop_internal.h"
 #include "core/cli/terminate/terminate_internal.h"
 
@@ -51,6 +52,8 @@ static const cli_command commands[] = {
     {"stop", "stop the on-box service unit", "stop [flags]", cli_cmd_stop, 1, 0},
     {"logs", "collect and preserve instance logs",
      "logs collect --instance-id <id>", cli_cmd_logs, 1, 0},
+    {"reset-ddns", "set and verify the DDNS A record for a target IPv4",
+     "reset-ddns [--ip <ipv4>]", cli_cmd_reset_ddns, 1, 0},
 };
 
 #define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
@@ -197,6 +200,10 @@ static const cli_option_spec *command_options(const char *verb, size_t *count) {
     if (strcmp(verb, "logs") == 0) {
         *count = logs_option_count;
         return logs_option_specs;
+    }
+    if (strcmp(verb, "reset-ddns") == 0) {
+        *count = reset_ddns_option_count;
+        return reset_ddns_option_specs;
     }
     return NULL;
 }

@@ -13,9 +13,9 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#include "cfn.h"
+#include "libaws/cfn.h"
 #include "cli.h"
-#include "iam.h"
+#include "libaws/iam.h"
 #include "provision.h"
 
 #ifdef __cplusplus
@@ -30,46 +30,46 @@ extern "C" {
 #define PROVISION_LOCAL_CREDENTIALS_ERROR 1000001
 
 typedef struct provision_ops {
-    int (*aws_init)(void *ud, const char *profile, aws_ctx **out);
-    void (*aws_free)(void *ud, aws_ctx *aws);
-    int (*cfn_create)(void *ud, aws_ctx *aws, cfn_client **out);
-    void (*cfn_destroy)(void *ud, cfn_client *client);
-    int (*describe_stacks)(void *ud, cfn_client *client, const char *region,
-                           const char *stack_name, cfn_stack_list *out);
-    void (*stack_list_free)(void *ud, cfn_stack_list *list);
-    int (*create_change_set)(void *ud, cfn_client *client, const char *region,
-                             const cfn_change_set_spec *spec,
-                             cfn_change_set_result *out);
-    int (*wait_change_set)(void *ud, cfn_client *client, const char *region,
+    int (*aws_init)(void *ud, const char *profile, libaws_ctx **out);
+    void (*aws_free)(void *ud, libaws_ctx *aws);
+    int (*cfn_create)(void *ud, libaws_ctx *aws, libaws_cfn_client **out);
+    void (*cfn_destroy)(void *ud, libaws_cfn_client *client);
+    int (*describe_stacks)(void *ud, libaws_cfn_client *client, const char *region,
+                           const char *stack_name, libaws_cfn_stack_list *out);
+    void (*stack_list_free)(void *ud, libaws_cfn_stack_list *list);
+    int (*create_change_set)(void *ud, libaws_cfn_client *client, const char *region,
+                             const libaws_cfn_change_set_spec *spec,
+                             libaws_cfn_change_set_result *out);
+    int (*wait_change_set)(void *ud, libaws_cfn_client *client, const char *region,
                            const char *stack_name, const char *change_set_name,
                            int attempts, int interval_sec, int *timed_out,
                            int *no_changes);
-    int (*describe_change_set)(void *ud, cfn_client *client, const char *region,
+    int (*describe_change_set)(void *ud, libaws_cfn_client *client, const char *region,
                                const char *stack_name,
                                const char *change_set_name,
-                               cfn_change_set *out);
-    void (*change_set_free)(void *ud, cfn_change_set *change_set);
-    int (*execute_change_set)(void *ud, cfn_client *client, const char *region,
+                               libaws_cfn_change_set *out);
+    void (*change_set_free)(void *ud, libaws_cfn_change_set *change_set);
+    int (*execute_change_set)(void *ud, libaws_cfn_client *client, const char *region,
                               const char *stack_name,
                               const char *change_set_name);
-    int (*delete_change_set)(void *ud, cfn_client *client, const char *region,
+    int (*delete_change_set)(void *ud, libaws_cfn_client *client, const char *region,
                              const char *stack_name,
                              const char *change_set_name);
-    int (*wait_stack)(void *ud, cfn_client *client, const char *region,
-                      const char *stack_name, cfn_wait_operation operation,
+    int (*wait_stack)(void *ud, libaws_cfn_client *client, const char *region,
+                      const char *stack_name, libaws_cfn_wait_operation operation,
                       int attempts, int interval_sec, int *timed_out);
-    int (*delete_stack)(void *ud, cfn_client *client, const char *region,
+    int (*delete_stack)(void *ud, libaws_cfn_client *client, const char *region,
                         const char *stack_name);
     /* IAM/STS identity + access-key management (CONTRACT Amendment 6). */
-    int (*iam_identity)(void *ud, aws_ctx *ctx, char **out_arn);
-    int (*iam_list_keys)(void *ud, aws_ctx *ctx, const char *user,
-                         iam_key **out, size_t *out_count);
-    int (*iam_create_key)(void *ud, aws_ctx *ctx, const char *user,
-                          iam_key *out);
-    int (*iam_delete_key)(void *ud, aws_ctx *ctx, const char *user,
+    int (*iam_identity)(void *ud, libaws_ctx *ctx, char **out_arn);
+    int (*iam_list_keys)(void *ud, libaws_ctx *ctx, const char *user,
+                         libaws_iam_key **out, size_t *out_count);
+    int (*iam_create_key)(void *ud, libaws_ctx *ctx, const char *user,
+                          libaws_iam_key *out);
+    int (*iam_delete_key)(void *ud, libaws_ctx *ctx, const char *user,
                           const char *key_id);
-    void (*iam_key_free)(void *ud, iam_key *key);
-    void (*iam_keys_free)(void *ud, iam_key *keys, size_t count);
+    void (*libaws_iam_key_free)(void *ud, libaws_iam_key *key);
+    void (*libaws_iam_keys_free)(void *ud, libaws_iam_key *keys, size_t count);
     /* Local ~/.aws/credentials helpers (ini-backed writes with backup). */
     int (*credentials_key_id)(void *ud, const char *profile, char **out);
     int (*credentials_write)(void *ud, const char *profile, const char *key_id,
@@ -126,7 +126,7 @@ int provision_region_variant(const char *config_dir,
  * project caller ARN is not :user/<project>. Returns 0 or an errno-style code.
  */
 int provision_ensure_keys(const provision_env *env, const provision_ops *ops,
-                          void *ud, aws_ctx *admin_aws,
+                          void *ud, libaws_ctx *admin_aws,
                           int *identity_mismatch);
 
 /*
@@ -141,7 +141,7 @@ void provision_set_ops_for_test(const provision_ops *ops, void *ud);
 
 /* Test-only: the production aws_init seam, so tests can assert the signal
  * abort hook is installed on a real client. */
-int provision_prod_aws_init_for_test(const char *profile, aws_ctx **out);
+int provision_prod_aws_init_for_test(const char *profile, libaws_ctx **out);
 
 #ifdef __cplusplus
 }

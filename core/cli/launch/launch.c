@@ -121,12 +121,12 @@ static void sleep_seconds(int seconds) {
 
 /*
  * Poll the running waiter one attempt at a time so the boot wait is observable
- * on stderr. A single-attempt call is exactly one aws_wait poll: the effective
+ * on stderr. A single-attempt call is exactly one libaws_wait poll: the effective
  * budget (polls x interval) and abort-check semantics are unchanged. Progress
  * goes to stderr so `--json` keeps stdout clean.
  */
 static int wait_running_with_progress(instance_runtime *rt, const char *id,
-                                      ec2_instance *out, int *timed_out) {
+                                      libaws_ec2_instance *out, int *timed_out) {
     int attempts = rt->wait_attempts > 0 ? rt->wait_attempts : 1;
     int interval = rt->wait_interval > 0 ? rt->wait_interval : 0;
     int budget = interval > 0 ? attempts * interval : attempts;
@@ -174,14 +174,14 @@ static void report_setup_progress(void *user, int elapsed_sec) {
 }
 
 /* Resolve the effective AMI for `arch` (pinned/ssm/baked, no fallbacks). */
-static int resolve_ami(instance_runtime *rt, const cfn_stack *stack,
+static int resolve_ami(instance_runtime *rt, const libaws_cfn_stack *stack,
                        const char *arch, char *out, size_t cap) {
     const char *policy = rt->cfg.ami_policy;
 
     if (strcmp(policy, "pinned") == 0) {
         /* The stack is the only source of truth under a pin: never fall back
          * to config (config pins reach the stack only through deploy). */
-        const char *value = cfn_stack_parameter(
+        const char *value = libaws_cfn_stack_parameter(
             stack, strcmp(arch, "arm64") == 0 ? "AmiIdArm64" : "AmiIdAmd64");
 
         if (value == NULL || value[0] == '\0') {
@@ -192,7 +192,7 @@ static int resolve_ami(instance_runtime *rt, const cfn_stack *stack,
     }
     {
         char name[INST_SSM_PARAM_MAX];
-        ssm_parameter parameter;
+        libaws_ssm_parameter parameter;
         int rc;
 
         if (strcmp(policy, "baked") == 0) {
@@ -206,12 +206,12 @@ static int resolve_ami(instance_runtime *rt, const cfn_stack *stack,
             return ENOENT;
         }
         memset(&parameter, 0, sizeof parameter);
-        rc = rt->svc.ssm_get_parameter(rt->svc.ssm, name, 0, &parameter);
+        rc = rt->svc.libaws_ssm_get_parameter(rt->svc.ssm, name, 0, &parameter);
         if (rc != 0) {
             return rc;
         }
         snprintf(out, cap, "%s", parameter.value != NULL ? parameter.value : "");
-        ssm_parameter_free(&parameter);
+        libaws_ssm_parameter_free(&parameter);
         return out[0] != '\0' ? 0 : ENOENT;
     }
 }
@@ -241,20 +241,20 @@ static const char *const *launch_arch_list(const instance_config *cfg) {
 /* Terminate `id` and wait; returns 0 or EIO/ETIMEDOUT-class failure. */
 static int terminate_and_wait(instance_runtime *rt, const char *const *ids,
                               size_t count, int *timed_out) {
-    ec2_terminate_result result;
+    libaws_ec2_terminate_result result;
     int rc;
 
-    if (rt->svc.ec2_terminate_instances == NULL ||
-        rt->svc.ec2_wait_terminated == NULL) {
+    if (rt->svc.libaws_ec2_terminate_instances == NULL ||
+        rt->svc.libaws_ec2_wait_terminated == NULL) {
         return ENOSYS;
     }
     memset(&result, 0, sizeof result);
-    rc = rt->svc.ec2_terminate_instances(rt->svc.ec2, ids, count, &result);
-    ec2_terminate_result_free(&result);
+    rc = rt->svc.libaws_ec2_terminate_instances(rt->svc.ec2, ids, count, 0, &result);
+    libaws_ec2_terminate_result_free(&result);
     if (rc != 0) {
         return rc;
     }
-    return rt->svc.ec2_wait_terminated(rt->svc.ec2, ids, count,
+    return rt->svc.libaws_ec2_wait_terminated(rt->svc.ec2, ids, count,
                                        rt->wait_attempts, rt->wait_interval,
                                        timed_out);
 }
@@ -391,17 +391,17 @@ static int launch_fail(instance_runtime *rt, const launch_options *opts,
             cleanup_failed = 1;
         } else {
             const char *restore = "0.0.0.0";
-            ec2_instance_list list;
+            libaws_ec2_instance_list list;
 
             memset(&list, 0, sizeof list);
-            if (rt->svc.ec2_describe_instances != NULL) {
+            if (rt->svc.libaws_ec2_describe_instances != NULL) {
                 const char *const project_values[] = {rt->cfg.project};
-                ec2_filter filter = {"tag:Project", project_values, 1};
+                libaws_ec2_filter filter = {"tag:Project", project_values, 1};
 
-                if (rt->svc.ec2_describe_instances(rt->svc.ec2, &filter, 1,
+                if (rt->svc.libaws_ec2_describe_instances(rt->svc.ec2, &filter, 1,
                                                    &list) == 0) {
                     restore = instance_restore_ip(snapshot_ip, &list);
-                    ec2_instance_list_free(&list);
+                    libaws_ec2_instance_list_free(&list);
                 }
             }
             snprintf(target, sizeof target, "%s", restore);
@@ -484,15 +484,15 @@ static void derive_variant(const char *member, const char *flag, char *out,
  * member -> verification failure), EINVAL/EAMBIGUOUS choice (usage), EBADMSG
  * (manifest sha mismatch -> verification failure), or another errno.
  */
-static int resolve_release(instance_runtime *rt, const cfn_stack *stack,
+static int resolve_release(instance_runtime *rt, const libaws_cfn_stack *stack,
                            const char *arch, const char *variant,
                            char *tag_out, size_t tag_cap, char *member_out,
                            size_t member_cap, char *sha_out, size_t sha_cap,
                            char *member_sha_out, size_t member_sha_cap,
                            char *choices_out, size_t choices_cap) {
-    const char *tag = cfn_stack_tag(stack, "stackctl:release-tag");
-    const char *sha = cfn_stack_tag(stack, "stackctl:release-sha");
-    const char *bucket = cfn_stack_output(stack, "ArtifactBucketName");
+    const char *tag = libaws_cfn_stack_tag(stack, "stackctl:release-tag");
+    const char *sha = libaws_cfn_stack_tag(stack, "stackctl:release-sha");
+    const char *bucket = libaws_cfn_stack_output(stack, "ArtifactBucketName");
     char key[512];
     char *manifest = NULL;
     size_t len = 0;
@@ -502,18 +502,18 @@ static int resolve_release(instance_runtime *rt, const cfn_stack *stack,
         bucket == NULL || bucket[0] == '\0') {
         return ENOENT;
     }
-    if (rt->svc.s3_get_object == NULL) {
+    if (rt->svc.libaws_s3_get_object == NULL) {
         return ENOSYS;
     }
     if (snprintf(key, sizeof key, "releases/%s/release-manifest.txt", tag) >=
         (int)sizeof key) {
         return ENAMETOOLONG;
     }
-    rc = rt->svc.s3_get_object(rt->svc.s3, bucket, key, &manifest, &len);
+    rc = rt->svc.libaws_s3_get_object(rt->svc.s3, bucket, key, &manifest, &len);
     if (rc != 0) {
         return rc;
     }
-    rc = s3_sha256_verify(manifest, len, sha);
+    rc = libaws_s3_sha256_verify(manifest, len, sha);
     if (rc != 0) {
         free(manifest);
         return rc;
@@ -542,13 +542,13 @@ typedef struct {
 
 typedef int (*setup_env_visit)(void *ctx, const char *key, const char *value);
 
-static int visit_setup_env(instance_runtime *rt, const cfn_stack *stack,
+static int visit_setup_env(instance_runtime *rt, const libaws_cfn_stack *stack,
                            const char *arch, const char *variant,
                            const char *member, const char *member_sha,
                            const char *stage_dir, setup_env_visit visit,
                            void *ctx) {
-    const char *bucket = cfn_stack_output(stack, "ArtifactBucketName");
-    const char *tag = cfn_stack_tag(stack, "stackctl:release-tag");
+    const char *bucket = libaws_cfn_stack_output(stack, "ArtifactBucketName");
+    const char *tag = libaws_cfn_stack_tag(stack, "stackctl:release-tag");
     int rc = 0;
 
     rc = visit(ctx, "STACKCTL_PROJECT", rt->cfg.project);
@@ -560,7 +560,7 @@ static int visit_setup_env(instance_runtime *rt, const cfn_stack *stack,
     }
     if (rc == 0) {
         rc = visit(ctx, "STACKCTL_MANIFEST_SHA",
-                   cfn_stack_tag(stack, "stackctl:release-sha"));
+                   libaws_cfn_stack_tag(stack, "stackctl:release-sha"));
     }
     if (rc == 0) {
         rc = visit(ctx, "STACKCTL_MEMBER", member);
@@ -581,7 +581,7 @@ static int visit_setup_env(instance_runtime *rt, const cfn_stack *stack,
         rc = visit(ctx, "STACKCTL_BUCKET_ARTIFACT", bucket);
     }
     if (rc == 0) {
-        const char *cert_bucket = cfn_stack_output(stack, "CertBucketName");
+        const char *cert_bucket = libaws_cfn_stack_output(stack, "CertBucketName");
 
         /* An absent/empty output means the cert bucket module is disabled. */
         if (cert_bucket != NULL && cert_bucket[0] != '\0') {
@@ -777,7 +777,7 @@ static int build_setup_script(char *out, size_t cap, const char *stage_dir,
 }
 
 /* Build the setup command string passed as the remote ssh operand. */
-static int build_setup_command(instance_runtime *rt, const cfn_stack *stack,
+static int build_setup_command(instance_runtime *rt, const libaws_cfn_stack *stack,
                                const char *arch, const char *variant,
                                const char *member, const char *member_sha,
                                const char *nonce, char *out, size_t cap) {
@@ -785,8 +785,8 @@ static int build_setup_command(instance_runtime *rt, const cfn_stack *stack,
     char script[4096];
     char env_refs[2048];
     char derived[INST_ARCH_MAX];
-    const char *bucket = cfn_stack_output(stack, "ArtifactBucketName");
-    const char *tag = cfn_stack_tag(stack, "stackctl:release-tag");
+    const char *bucket = libaws_cfn_stack_output(stack, "ArtifactBucketName");
+    const char *tag = libaws_cfn_stack_tag(stack, "stackctl:release-tag");
     size_t used = 0;
     size_t env_used = 0;
     int rc = 0;
@@ -1018,22 +1018,22 @@ static int deliver_ddns_password(instance_runtime *rt, const char *ip,
 }
 
 int launch_execute(instance_runtime *rt, const launch_options *opts) {
-    cfn_stack_list stacks;
-    const cfn_stack *stack = NULL;
-    ec2_image_list images;
+    libaws_cfn_stack_list stacks;
+    const libaws_cfn_stack *stack = NULL;
+    libaws_ec2_image_list images;
     char arch[INST_ARCH_MAX] = {0};
     const char *why = NULL;
     char ami[INST_AMI_ID_MAX] = {0};
-    char instance_type[EC2_TYPE_MAX] = {0};
-    char root_device[EC2_TYPE_MAX] = {0};
+    char instance_type[LIBAWS_EC2_TYPE_MAX] = {0};
+    char root_device[LIBAWS_EC2_TYPE_MAX] = {0};
     char fqdn[INST_FQDN_MAX] = {0};
     char snapshot_ip[64] = {0};
     char password[INST_PATH_MAX];
     char nonce[33];
     char client_token[65];
-    ec2_run_result run_result;
-    ec2_instance ready;
-    char new_ip[EC2_IP_MAX] = {0};
+    libaws_ec2_run_result run_result;
+    libaws_ec2_instance ready;
+    char new_ip[LIBAWS_EC2_IP_MAX] = {0};
     char artifact_bucket[INST_BUCKETS_MAX] = {0};
     char release_tag[STATE_TAG_MAX] = {0};
     char release_sha[INST_SHA_MAX] = {0};
@@ -1100,37 +1100,37 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
     {
         char stack_name[INST_PROJECT_MAX + 16];
 
-        if (rt->svc.cfn_describe_stacks == NULL) {
+        if (rt->svc.libaws_cfn_describe_stacks == NULL) {
             return instance_fail(rt, CLI_EXIT_USAGE,
                                  "CloudFormation unavailable");
         }
         snprintf(stack_name, sizeof stack_name, "%s-infra", rt->cfg.project);
-        rc = rt->svc.cfn_describe_stacks(rt->svc.cfn, rt->cfg.region,
+        rc = rt->svc.libaws_cfn_describe_stacks(rt->svc.cfn, rt->cfg.region,
                                          stack_name, &stacks);
         if (rc == ENOENT || stacks.count == 0) {
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_USAGE,
                                  "infra stack %s not found; run `stackctl "
                                  "deploy` first",
                                  stack_name);
         }
         if (rc != 0) {
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_AWS,
                                  "cannot describe the infra stack");
         }
         stack = &stacks.items[0];
     }
 
-    if (cfn_stack_output(stack, "SubnetId") == NULL ||
-        cfn_stack_output(stack, "SecurityGroupId") == NULL ||
-        cfn_stack_output(stack, "InstanceProfileName") == NULL) {
-        cfn_stack_list_free(&stacks);
+    if (libaws_cfn_stack_output(stack, "SubnetId") == NULL ||
+        libaws_cfn_stack_output(stack, "SecurityGroupId") == NULL ||
+        libaws_cfn_stack_output(stack, "InstanceProfileName") == NULL) {
+        libaws_cfn_stack_list_free(&stacks);
         return instance_fail(rt, CLI_EXIT_USAGE,
                              "infra stack is missing required outputs");
     }
     {
-        const char *bucket = cfn_stack_output(stack, "ArtifactBucketName");
+        const char *bucket = libaws_cfn_stack_output(stack, "ArtifactBucketName");
 
         if (bucket != NULL) {
             snprintf(artifact_bucket, sizeof artifact_bucket, "%s", bucket);
@@ -1154,29 +1154,29 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
             rc = resolve_ami(rt, stack, arches[i], candidate,
                              sizeof candidate);
             if (rc == ENOENT) {
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return instance_fail(
                     rt, CLI_EXIT_USAGE,
                     "no effective AMI for %s; run deploy first", arches[i]);
             }
             if (rc != 0) {
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return instance_fail(rt, CLI_EXIT_AWS,
                                      "cannot resolve the %s AMI", arches[i]);
             }
             memset(&images, 0, sizeof images);
             ami_ids[0] = candidate;
-            rc = rt->svc.ec2_describe_images(rt->svc.ec2, ami_ids, 1, &images);
+            rc = rt->svc.libaws_ec2_describe_images(rt->svc.ec2, ami_ids, 1, &images);
             if (rc != 0) {
-                ec2_image_list_free(&images);
-                cfn_stack_list_free(&stacks);
+                libaws_ec2_image_list_free(&images);
+                libaws_cfn_stack_list_free(&stacks);
                 return instance_fail(rt, CLI_EXIT_AWS,
                                      "cannot describe the %s AMI %s",
                                      arches[i], candidate);
             }
             if (images.count == 0) {
-                ec2_image_list_free(&images);
-                cfn_stack_list_free(&stacks);
+                libaws_ec2_image_list_free(&images);
+                libaws_cfn_stack_list_free(&stacks);
                 return instance_fail(
                     rt, CLI_EXIT_USAGE,
                     "AMI %s for %s does not exist in %s", candidate,
@@ -1187,7 +1187,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                 snprintf(root_device, sizeof root_device, "%s",
                          images.items[0].root_device_name);
             }
-            ec2_image_list_free(&images);
+            libaws_ec2_image_list_free(&images);
         }
     }
 
@@ -1201,7 +1201,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                          sizeof release_sha, member_sha, sizeof member_sha,
                          choices, sizeof choices);
     if (rc == ENOENT) {
-        cfn_stack_list_free(&stacks);
+        libaws_cfn_stack_list_free(&stacks);
         return instance_fail(
             rt, CLI_EXIT_VERIFY,
             "release manifest/member for %s is missing from the artifact "
@@ -1209,14 +1209,14 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
             arch);
     }
     if (rc == EBADMSG) {
-        cfn_stack_list_free(&stacks);
+        libaws_cfn_stack_list_free(&stacks);
         return instance_fail(
             rt, CLI_EXIT_VERIFY,
             "release manifest sha does not match stackctl:release-sha; "
             "redeploy or roll back");
     }
     if (rc == EINVAL) {
-        cfn_stack_list_free(&stacks);
+        libaws_cfn_stack_list_free(&stacks);
         return instance_fail(
             rt, CLI_EXIT_USAGE,
             "release manifest member for %s is ambiguous (choices: %s); pass "
@@ -1224,7 +1224,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
             arch, choices[0] != '\0' ? choices : "unknown");
     }
     if (rc != 0) {
-        cfn_stack_list_free(&stacks);
+        libaws_cfn_stack_list_free(&stacks);
         return instance_fail(rt, CLI_EXIT_AWS,
                              "cannot resolve the release manifest");
     }
@@ -1236,12 +1236,12 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
         if (rt->svc.dns_record_exists != NULL &&
             rt->svc.dns_record_exists(rt->cfg.ddns_domain, rt->cfg.ddns_host,
                                       &exists) != 0) {
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_AWS,
                                  "cannot check the DDNS record");
         }
         if (!exists) {
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(
                 rt, CLI_EXIT_USAGE,
                 "DDNS A record %s.%s is missing; create the A+Dynamic DNS "
@@ -1250,27 +1250,27 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
         }
         rc = instance_ddns_password(rt, password, sizeof password);
         if (rc == ENOENT) {
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(
                 rt, CLI_EXIT_USAGE,
                 "DDNS SSM parameter /%s/ddns/password is missing", rt->cfg.project);
         }
         if (rc != 0) {
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_AWS,
                                  "cannot read the DDNS SSM parameter");
         }
         if (instance_dns_snapshot(rt, snapshot_ip, sizeof snapshot_ip, NULL) !=
             0) {
             memset(password, 0, sizeof password);
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_USAGE,
                                  "cannot snapshot the DDNS A record");
         }
         if (instance_fqdn(rt->cfg.ddns_host, rt->cfg.ddns_domain, fqdn,
                           sizeof fqdn) != 0) {
             memset(password, 0, sizeof password);
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_USAGE, "invalid DDNS host/domain");
         }
     } else {
@@ -1278,7 +1278,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
     }
     if (rt->cfg.operator_cidr[0] == '\0') {
         memset(password, 0, sizeof password);
-        cfn_stack_list_free(&stacks);
+        libaws_cfn_stack_list_free(&stacks);
         return instance_fail(rt, CLI_EXIT_USAGE,
                              "SSH impossible; set OPERATOR_CIDR and redeploy");
     }
@@ -1287,7 +1287,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
     rc = instance_nonce(nonce);
     if (rc != 0 || instance_client_token(rt->cfg.project, nonce, client_token) != 0) {
         memset(password, 0, sizeof password);
-        cfn_stack_list_free(&stacks);
+        libaws_cfn_stack_list_free(&stacks);
         return instance_fail(rt, CLI_EXIT_USAGE, "cannot generate launch nonce");
     }
 
@@ -1295,20 +1295,21 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
     instance_err(rt, "stackctl: requesting a %s instance (%s)\n",
                  spot ? "spot" : "on-demand", instance_type);
     {
-        ec2_run_spec spec;
+        libaws_ec2_run_spec spec;
 
         memset(&spec, 0, sizeof spec);
         spec.ami_id = ami;
         spec.instance_type = instance_type;
         spec.key_name = rt->cfg.key_name;
-        spec.subnet_id = cfn_stack_output(stack, "SubnetId");
-        spec.security_group_id = cfn_stack_output(stack, "SecurityGroupId");
+        spec.subnet_id = libaws_cfn_stack_output(stack, "SubnetId");
+        spec.security_group_id = libaws_cfn_stack_output(stack, "SecurityGroupId");
         spec.instance_profile_name =
-            cfn_stack_output(stack, "InstanceProfileName");
+            libaws_cfn_stack_output(stack, "InstanceProfileName");
         spec.client_token = client_token;
         spec.project = rt->cfg.project;
         spec.name = fqdn;
         spec.launch_nonce = nonce;
+        spec.launch_nonce_tag_key = "stackctl:launch-nonce";
         spec.root_device_name = root_device;
         spec.root_volume_type =
             rt->cfg.root_volume_type[0] != '\0' ? rt->cfg.root_volume_type
@@ -1316,16 +1317,47 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
         spec.root_volume_size_gb = rt->cfg.root_volume_size_gb;
         spec.spot = spot;
 
-        rc = rt->svc.ec2_run_instances(rt->svc.ec2, &spec, &run_result);
+        rc = rt->svc.libaws_ec2_run_instances(rt->svc.ec2, &spec, &run_result);
         if (rc != 0) {
             memset(password, 0, sizeof password);
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return instance_fail(rt, CLI_EXIT_AWS, "RunInstances failed");
         }
     }
 
     instance_err(rt, "stackctl: requested instance %s; waiting for it to run\n",
                  run_result.instance_id);
+
+    /*
+     * Mark the new instance SelfTerminate=true so its instance role may call
+     * TerminateInstances for idle self-termination (the pinned libaws
+     * RunInstances only emits Project/Name/launch-nonce tags). Tag before the
+     * waiter so the permission is in place the moment the instance can run its
+     * setup; a tag failure fails the launch and terminates the instance.
+     */
+    {
+        const char *ids[1] = {run_result.instance_id};
+        libaws_ec2_tag tag;
+
+        memset(&tag, 0, sizeof tag);
+        snprintf(tag.key, sizeof tag.key, "%s", "SelfTerminate");
+        snprintf(tag.value, sizeof tag.value, "%s", "true");
+        if (rt->svc.libaws_ec2_tag_instances == NULL) {
+            rc = ENOSYS;
+        } else {
+            rc = rt->svc.libaws_ec2_tag_instances(rt->svc.ec2, ids, 1, &tag, 1);
+        }
+        if (rc != 0) {
+            int result;
+
+            memset(password, 0, sizeof password);
+            libaws_cfn_stack_list_free(&stacks);
+            result = launch_fail(rt, opts, run_result.instance_id, new_ip,
+                                 snapshot_ip, artifact_bucket,
+                                 "tagging SelfTerminate failed", CLI_EXIT_AWS);
+            return result;
+        }
+    }
 
     /* Ready waiter. */
     rc = wait_running_with_progress(rt, run_result.instance_id, &ready,
@@ -1335,7 +1367,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
         int result;
 
         memset(password, 0, sizeof password);
-        cfn_stack_list_free(&stacks);
+        libaws_cfn_stack_list_free(&stacks);
         result = launch_fail(rt, opts, run_result.instance_id, new_ip,
                              snapshot_ip, artifact_bucket, "waiter failed",
                              status);
@@ -1358,7 +1390,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
             int result;
 
             memset(password, 0, sizeof password);
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             result = launch_fail(rt, opts, run_result.instance_id, new_ip,
                                  snapshot_ip, artifact_bucket,
                                  "DDNS update failed", CLI_EXIT_LAUNCH);
@@ -1396,7 +1428,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                          "stackctl: waiting for console host-key fingerprints "
                          "(attempt %d/%d)\n",
                          attempt + 1, attempts);
-            rc = rt->svc.ec2_get_console_output(
+            rc = rt->svc.libaws_ec2_get_console_output(
                 rt->svc.ec2, run_result.instance_id, &console);
             if (rc == 0) {
                 console_error = 0;
@@ -1511,7 +1543,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
         if (failure != 0) {
             int result;
 
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             result = launch_fail(rt, opts, run_result.instance_id, new_ip,
                                  snapshot_ip, artifact_bucket, failure_reason,
                                  failure);
@@ -1529,7 +1561,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                                       : LAUNCH_DEFAULT_SSH_TIMEOUT);
 
             if (delivered != CLI_EXIT_OK) {
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket, "DDNS password delivery failed",
                                    delivered);
@@ -1559,7 +1591,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                                     sizeof command) != 0) {
                 instance_err(rt,
                              "stackctl: building the setup command failed\n");
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket, "setup command build failed",
                                    CLI_EXIT_USAGE);
@@ -1590,7 +1622,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
             operands[1] = command;
             if (sshc_build_argv(SSHC_KIND_SSH, &ssh_opts, operands, 2,
                                 &argv) != 0) {
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket, "setup command build failed",
                                    CLI_EXIT_USAGE);
@@ -1600,7 +1632,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
             if (sshc_build_argv(SSHC_KIND_SSH, &ssh_opts, reconnect_operands,
                                 2, &reconnect_argv) != 0) {
                 sshc_argv_free(argv);
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket, "setup command build failed",
                                    CLI_EXIT_USAGE);
@@ -1643,13 +1675,13 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
              */
             if (ssh_rc == EINTR) {
                 cli_signal_mark_consumed();
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket, "setup interrupted",
                                    CLI_EXIT_LAUNCH);
             }
             if (ssh_rc == ETIMEDOUT) {
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket, "setup timed out",
                                    CLI_EXIT_LAUNCH);
@@ -1660,7 +1692,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                     "cannot execute ssh for setup (%s); install the OpenSSH "
                     "client",
                     strerror(ssh_rc));
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket,
                                    "setup could not start the local ssh client",
@@ -1670,7 +1702,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                 (void)instance_fail(rt, CLI_EXIT_SSH,
                                     "SSH authentication rejected during setup");
                 ssh_auth_hint(rt);
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket,
                                    "setup SSH authentication failed",
@@ -1680,7 +1712,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                 (void)instance_fail(rt, CLI_EXIT_SSH,
                                     "SSH transport failure during setup");
                 ssh_hint(rt);
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket,
                                    "setup SSH transport failed", CLI_EXIT_SSH);
@@ -1690,7 +1722,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                                     "SSH setup session failed: %s",
                                     strerror(ssh_rc));
                 ssh_hint(rt);
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket, "setup SSH session failed",
                                    CLI_EXIT_SSH);
@@ -1704,7 +1736,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                              "stackctl: setup entrypoint failed with status "
                              "%d\n",
                              remote_rc);
-                cfn_stack_list_free(&stacks);
+                libaws_cfn_stack_list_free(&stacks);
                 return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                    snapshot_ip, artifact_bucket, "setup failed",
                                    setup_failure);
@@ -1713,19 +1745,19 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
     }
 
     /* Post-launch reconciliation: terminate extra same-nonce instances. */
-    if (rt->svc.ec2_describe_instances != NULL) {
-        ec2_instance_list all;
+    if (rt->svc.libaws_ec2_describe_instances != NULL) {
+        libaws_ec2_instance_list all;
 
         memset(&all, 0, sizeof all);
         {
             const char *const project_values[] = {rt->cfg.project};
-            ec2_filter filter = {"tag:Project", project_values, 1};
+            libaws_ec2_filter filter = {"tag:Project", project_values, 1};
 
-            if (rt->svc.ec2_describe_instances(rt->svc.ec2, &filter, 1,
+            if (rt->svc.libaws_ec2_describe_instances(rt->svc.ec2, &filter, 1,
                                                &all) == 0) {
                 for (size_t i = 0; i < all.count; i++) {
                     const char *other_nonce =
-                        ec2_instance_tag(&all.items[i],
+                        libaws_ec2_instance_tag(&all.items[i],
                                          "stackctl:launch-nonce");
 
                     if (other_nonce != NULL &&
@@ -1738,21 +1770,21 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                         (void)terminate_and_wait(rt, ids, 1, &extra_timeout);
                     }
                 }
-                ec2_instance_list_free(&all);
+                libaws_ec2_instance_list_free(&all);
             }
         }
     }
 
     /* Replacement of the previous instance (unless --keep-old). */
-    if (!opts->keep_old && rt->svc.ec2_describe_instances != NULL) {
-        ec2_instance_list all;
+    if (!opts->keep_old && rt->svc.libaws_ec2_describe_instances != NULL) {
+        libaws_ec2_instance_list all;
 
         memset(&all, 0, sizeof all);
         {
             const char *const project_values[] = {rt->cfg.project};
-            ec2_filter filter = {"tag:Project", project_values, 1};
+            libaws_ec2_filter filter = {"tag:Project", project_values, 1};
 
-            if (rt->svc.ec2_describe_instances(rt->svc.ec2, &filter, 1,
+            if (rt->svc.libaws_ec2_describe_instances(rt->svc.ec2, &filter, 1,
                                                &all) == 0) {
                 const char *ids[64];
                 size_t id_count = 0;
@@ -1780,8 +1812,8 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                         describe_leftovers(ids, id_count, leftovers,
                                            sizeof leftovers, commands,
                                            sizeof commands);
-                        ec2_instance_list_free(&all);
-                        cfn_stack_list_free(&stacks);
+                        libaws_ec2_instance_list_free(&all);
+                        libaws_cfn_stack_list_free(&stacks);
                         return instance_fail(
                             rt, CLI_EXIT_CLEANUP,
                             "failed to terminate the previous instance(s) %s; "
@@ -1806,7 +1838,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                         }
                     }
                 }
-                ec2_instance_list_free(&all);
+                libaws_ec2_instance_list_free(&all);
             }
         }
         (void)replaced;
@@ -1835,7 +1867,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
                          "stackctl: could not append the launch record (%s); "
                          "terminating %s to avoid an orphan\n",
                          strerror(record_rc), run_result.instance_id);
-            cfn_stack_list_free(&stacks);
+            libaws_cfn_stack_list_free(&stacks);
             return launch_fail(rt, opts, run_result.instance_id, new_ip,
                                snapshot_ip, artifact_bucket,
                                "launch record write failed",
@@ -1862,7 +1894,7 @@ int launch_execute(instance_runtime *rt, const launch_options *opts) {
         instance_out(rt, "launched %s (%s) at %s\n", run_result.instance_id,
                      instance_type, new_ip);
     }
-    cfn_stack_list_free(&stacks);
+    libaws_cfn_stack_list_free(&stacks);
     return CLI_EXIT_OK;
 }
 
