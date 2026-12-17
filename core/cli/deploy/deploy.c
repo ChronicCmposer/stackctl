@@ -42,9 +42,8 @@ struct prod_context {
     const char *project;
     const char *region;
     const char *bazel;
-    const char *tag;       /* provenance-resolved release tag */
-    const char *commit;    /* provenance-resolved HEAD commit */
-    FILE *err;             /* diagnostic stream for publish failures */
+    const char *release_config; /* BAZEL_RELEASE_CONFIG value */
+    FILE *err;                  /* diagnostic stream for publish failures */
     const deploy_ops *ops; /* complete_ops, for optional in-vtable seams */
     void *ops_ud;
     /*
@@ -211,39 +210,23 @@ static int commit_is_hex(const char *commit) {
 }
 
 /*
- * Render the two provenance action-env tokens consumed by the consumer's
- * stamped Bazel build. Both values must already match the release contract
- * (tag `vX.Y.Z`, commit 40-64 lowercase hex); each token is then shell-quoted
- * as defense in depth. Returns 0, EINVAL on an invalid value, or
- * ENAMETOOLONG when `out` cannot hold the result.
+ * Render the validated BAZEL_RELEASE_CONFIG value as a shell-quoted
+ * `--config=<value>` token for release Bazel invocations. Returns 0, EINVAL
+ * on an invalid/empty config value, or ENAMETOOLONG when `out` is too small.
  */
-static int deploy_action_env_flags(const char *tag, const char *commit,
-                                   char *out, size_t cap) {
-    char tokens[512];
-    char quoted_tag[256];
-    char quoted_commit[256];
+static int deploy_release_config_flag(const char *release_config, char *out,
+                                      size_t cap) {
+    char token[768];
     int rc;
 
-    if (!tag_is_semver(tag) || !commit_is_hex(commit)) {
+    if (!config_bazel_release_config_is_valid(release_config)) {
         return EINVAL;
     }
-    rc = snprintf(tokens, sizeof(tokens), "--action_env=GIT_TAG=%s", tag);
-    if (rc < 0 || (size_t)rc >= sizeof(tokens)) {
+    rc = snprintf(token, sizeof(token), "--config=%s", release_config);
+    if (rc < 0 || (size_t)rc >= sizeof(token)) {
         return ENAMETOOLONG;
     }
-    if (deploy_shell_quote(tokens, quoted_tag, sizeof(quoted_tag)) != 0) {
-        return ENAMETOOLONG;
-    }
-    rc = snprintf(tokens, sizeof(tokens), "--action_env=GIT_COMMIT=%s",
-                  commit);
-    if (rc < 0 || (size_t)rc >= sizeof(tokens)) {
-        return ENAMETOOLONG;
-    }
-    if (deploy_shell_quote(tokens, quoted_commit, sizeof(quoted_commit)) != 0) {
-        return ENAMETOOLONG;
-    }
-    rc = snprintf(out, cap, "%s %s", quoted_tag, quoted_commit);
-    if (rc < 0 || (size_t)rc >= cap) {
+    if (deploy_shell_quote(token, out, cap) != 0) {
         return ENAMETOOLONG;
     }
     return 0;
@@ -679,6 +662,93 @@ static int make_camel_arch(const char *arch, char *out, size_t cap) {
 /* Production stages                                                         */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * Verify one configured remote advertises both `refs/tags/<tag>` and the
+ * peeled `refs/tags/<tag>^{}` resolving to `head_commit`. Emits a diagnostic
+ * naming the failing remote and returns CLI_EXIT_VERIFY on any mismatch.
+ */
+static int provenance_remote_synced(const char *quoted_root,
+                                    const char *remote,
+                                    const char *tag,
+                                    const char *head_commit) {
+    char quoted_remote[512];
+    char command[PATH_MAX * 6];
+    char direct_ref[256];
+    char peeled_ref[256];
+    char *output = NULL;
+    char *line;
+    int direct_seen = 0;
+    int peeled_match = 0;
+    int rc;
+
+    if (deploy_shell_quote(remote, quoted_remote, sizeof(quoted_remote)) != 0) {
+        return CLI_EXIT_VERIFY;
+    }
+    rc = snprintf(direct_ref, sizeof(direct_ref), "refs/tags/%s", tag);
+    if (rc < 0 || (size_t)rc >= sizeof(direct_ref)) {
+        return CLI_EXIT_VERIFY;
+    }
+    rc = snprintf(peeled_ref, sizeof(peeled_ref), "refs/tags/%s^{}", tag);
+    if (rc < 0 || (size_t)rc >= sizeof(peeled_ref)) {
+        return CLI_EXIT_VERIFY;
+    }
+    rc = snprintf(command, sizeof(command),
+                  "git -C %s ls-remote %s '%s' '%s'", quoted_root,
+                  quoted_remote, direct_ref, peeled_ref);
+    if (rc < 0 || (size_t)rc >= sizeof(command)) {
+        return CLI_EXIT_VERIFY;
+    }
+    if (run_capture(command, &output) != 0) {
+        fprintf(stderr,
+                "stackctl: provenance gate failed: remote %s is unreachable "
+                "or rejected tag lookup for %s\n",
+                remote, tag);
+        return CLI_EXIT_VERIFY;
+    }
+    line = output;
+    while (*line != '\0') {
+        char *newline = strchr(line, '\n');
+        char *tab;
+
+        if (newline != NULL) {
+            *newline = '\0';
+        }
+        tab = strchr(line, '\t');
+        if (tab == NULL) {
+            tab = strchr(line, ' ');
+        }
+        if (tab != NULL) {
+            char *ref;
+
+            *tab = '\0';
+            ref = tab + 1;
+            while (*ref == ' ' || *ref == '\t') {
+                ref++;
+            }
+            if (strcmp(ref, direct_ref) == 0) {
+                direct_seen = 1;
+            }
+            if (strcmp(ref, peeled_ref) == 0 &&
+                strcmp(line, head_commit) == 0) {
+                peeled_match = 1;
+            }
+        }
+        if (newline == NULL) {
+            break;
+        }
+        line = newline + 1;
+    }
+    free(output);
+    if (!direct_seen || !peeled_match) {
+        fprintf(stderr,
+                "stackctl: provenance gate failed: remote %s lacks release "
+                "tag %s at HEAD %s\n",
+                remote, tag, head_commit);
+        return CLI_EXIT_VERIFY;
+    }
+    return 0;
+}
+
 static int prod_provenance(void *ud, const char *repo_root, int allow_dirty,
                            char *tag, size_t tag_cap, char *commit,
                            size_t commit_cap) {
@@ -778,13 +848,15 @@ static int prod_provenance(void *ud, const char *repo_root, int allow_dirty,
         char head_command[PATH_MAX * 2];
         char remote_command[PATH_MAX * 2];
         char *head = NULL;
-        char *remote = NULL;
+        char *remotes = NULL;
         char *head_token;
-        int matches = 0;
+        int remote_count = 0;
+        int rc2;
 
-        snprintf(head_command, sizeof(head_command),
-                 "git -C %s rev-parse HEAD", quoted_root);
-        if (run_capture(head_command, &head) != 0) {
+        rc2 = snprintf(head_command, sizeof(head_command),
+                       "git -C %s rev-parse HEAD", quoted_root);
+        if (rc2 < 0 || (size_t)rc2 >= sizeof(head_command) ||
+            run_capture(head_command, &head) != 0) {
             return CLI_EXIT_VERIFY;
         }
         head_token = first_token(head);
@@ -797,39 +869,66 @@ static int prod_provenance(void *ud, const char *repo_root, int allow_dirty,
             return CLI_EXIT_VERIFY;
         }
         snprintf(head_commit, sizeof(head_commit), "%s", head_token);
-        snprintf(remote_command, sizeof(remote_command),
-                 "git -C %s ls-remote origin 'refs/tags/%s' "
-                 "'refs/tags/%s^{}'",
-                 quoted_root, selected, selected);
-        if (run_capture(remote_command, &remote) == 0) {
-            char *line = remote;
+        if (!commit_is_hex(head_commit)) {
+            free(head);
+            return CLI_EXIT_VERIFY;
+        }
+        rc2 = snprintf(remote_command, sizeof(remote_command),
+                       "git -C %s remote", quoted_root);
+        if (rc2 < 0 || (size_t)rc2 >= sizeof(remote_command) ||
+            run_capture(remote_command, &remotes) != 0) {
+            free(head);
+            return CLI_EXIT_VERIFY;
+        }
+        {
+            char *line = remotes;
 
             while (*line != '\0') {
                 char *newline = strchr(line, '\n');
-                char *token;
+                size_t len = newline != NULL ? (size_t)(newline - line)
+                                             : strlen(line);
+                char remote[256];
 
-                if (newline != NULL) {
-                    *newline = '\0';
+                if (len >= sizeof(remote)) {
+                    fprintf(stderr,
+                            "stackctl: provenance gate failed: configured git "
+                            "remote name is too long to verify\n");
+                    free(remotes);
+                    free(head);
+                    return CLI_EXIT_VERIFY;
                 }
-                token = first_token(line);
-                if (token != NULL && strcmp(token, head_token) == 0) {
-                    matches = 1;
+                if (len > 0) {
+                    memcpy(remote, line, len);
+                    remote[len] = '\0';
+                    if (remote[len - 1] == '\r') {
+                        remote[len - 1] = '\0';
+                    }
+                    if (remote[0] != '\0') {
+                        remote_count++;
+                        if (provenance_remote_synced(quoted_root, remote,
+                                                     selected,
+                                                     head_token) != 0) {
+                            free(remotes);
+                            free(head);
+                            return CLI_EXIT_VERIFY;
+                        }
+                    }
                 }
                 if (newline == NULL) {
                     break;
                 }
                 line = newline + 1;
             }
-            free(remote);
         }
+        free(remotes);
         free(head);
-        if (!matches) {
+        if (remote_count == 0) {
+            fprintf(stderr,
+                    "stackctl: provenance gate failed: no git remotes "
+                    "configured to verify release tag %s\n",
+                    selected);
             return CLI_EXIT_VERIFY;
         }
-    }
-
-    if (!commit_is_hex(head_commit)) {
-        return CLI_EXIT_VERIFY;
     }
     snprintf(tag, tag_cap, "%s", selected);
     snprintf(commit, commit_cap, "%s", head_commit);
@@ -852,12 +951,12 @@ static int prod_freshness(void *ud, const char *repo_root,
     char quoted_root[PATH_MAX * 2];
     char expr[PATH_MAX];
     char list[PATH_MAX];
-    char action_env[512];
+    char config_flag[768];
     int rc;
 
     if (ctx == NULL ||
-        deploy_action_env_flags(ctx->tag, ctx->commit, action_env,
-                                sizeof(action_env)) != 0) {
+        deploy_release_config_flag(ctx->release_config, config_flag,
+                                   sizeof(config_flag)) != 0) {
         return CLI_EXIT_FRESHNESS;
     }
     if (deploy_shell_quote(repo_root, quoted_root, sizeof(quoted_root)) != 0 ||
@@ -868,7 +967,7 @@ static int prod_freshness(void *ud, const char *repo_root,
     rc = snprintf(command, sizeof(command),
                   "cd %s && '%s' cquery --output=files %s '%s' >/dev/null "
                   "2>&1 && '%s' build --check_up_to_date %s %s >/dev/null 2>&1",
-                  quoted_root, bazel, action_env, expr, bazel, action_env,
+                  quoted_root, bazel, config_flag, expr, bazel, config_flag,
                   list);
     if (rc < 0 || (size_t)rc >= sizeof(command)) {
         return CLI_EXIT_FRESHNESS;
@@ -877,13 +976,12 @@ static int prod_freshness(void *ud, const char *repo_root,
 }
 
 int deploy_prod_freshness_for_test(const char *repo_root, const char *bazel,
-                                   const char *targets, const char *tag,
-                                   const char *commit) {
+                                   const char *targets,
+                                   const char *release_config) {
     struct prod_context ctx = {0};
 
     ctx.bazel = bazel;
-    ctx.tag = tag;
-    ctx.commit = commit;
+    ctx.release_config = release_config;
     return prod_freshness(&ctx, repo_root, targets);
 }
 
@@ -1540,15 +1638,15 @@ static int prod_cquery_files(const struct prod_context *ctx,
     char command[PATH_MAX * 8];
     char quoted_root[PATH_MAX * 2];
     char expr[PATH_MAX];
-    char action_env[512];
+    char config_flag[768];
     const char *bazel = ctx != NULL && ctx->bazel != NULL ? ctx->bazel
                                                            : "bazel";
     char *raw = NULL;
     int rc;
 
     if (ctx == NULL ||
-        deploy_action_env_flags(ctx->tag, ctx->commit, action_env,
-                                sizeof(action_env)) != 0) {
+        deploy_release_config_flag(ctx->release_config, config_flag,
+                                   sizeof(config_flag)) != 0) {
         return EINVAL;
     }
     if (deploy_shell_quote(repo_root, quoted_root, sizeof(quoted_root)) != 0 ||
@@ -1557,7 +1655,7 @@ static int prod_cquery_files(const struct prod_context *ctx,
     }
     rc = snprintf(command, sizeof(command),
                   "cd %s && '%s' cquery --output=files %s '%s'", quoted_root,
-                  bazel, action_env, expr);
+                  bazel, config_flag, expr);
     if (rc < 0 || (size_t)rc >= sizeof(command)) {
         return EIO;
     }
@@ -1589,25 +1687,25 @@ static int prod_preflight_publish(void *ud, const char *repo_root,
                                   const char *targets);
 
 int deploy_prod_cquery_files_for_test(const char *repo_root, const char *bazel,
-                                      const char *targets, const char *tag,
-                                      const char *commit, char **paths_out) {
+                                      const char *targets,
+                                      const char *release_config,
+                                      char **paths_out) {
     struct prod_context ctx = {0};
 
     ctx.bazel = bazel;
-    ctx.tag = tag;
-    ctx.commit = commit;
+    ctx.release_config = release_config;
     return prod_cquery_files(&ctx, repo_root, targets, paths_out);
 }
 
 int deploy_prod_preflight_publish_for_test(const char *repo_root,
                                            const char *bazel,
-                                           const char *targets, const char *tag,
-                                           const char *commit, FILE *err) {
+                                           const char *targets,
+                                           const char *release_config,
+                                           FILE *err) {
     struct prod_context ctx = {0};
 
     ctx.bazel = bazel;
-    ctx.tag = tag;
-    ctx.commit = commit;
+    ctx.release_config = release_config;
     ctx.err = err;
     return prod_preflight_publish(&ctx, repo_root, targets);
 }
@@ -2192,13 +2290,12 @@ static int prod_preflight_publish(void *ud, const char *repo_root,
  * list through the same reuse path publish_release uses. */
 int deploy_prod_publish_paths_after_preflight_for_test(
     const char *repo_root, const char *bazel, const char *targets,
-    const char *tag, const char *commit, char **paths_out) {
+    const char *release_config, char **paths_out) {
     struct prod_context ctx = {0};
     int rc;
 
     ctx.bazel = bazel;
-    ctx.tag = tag;
-    ctx.commit = commit;
+    ctx.release_config = release_config;
     ctx.err = stderr;
     rc = prod_preflight_publish(&ctx, repo_root, targets);
     if (rc != CLI_EXIT_OK) {
@@ -2808,6 +2905,8 @@ static int deploy_run_impl(deploy_env *env) {
         prod_ctx.project = config_project(env->cfg);
         prod_ctx.region = config_region(env->cfg);
         prod_ctx.bazel = config_get(env->cfg, "BAZEL_COMMAND");
+        prod_ctx.release_config =
+            config_get(env->cfg, "BAZEL_RELEASE_CONFIG");
         prod_ctx.err = env->err;
         prod_ctx.ops = &complete_ops;
         prod_ctx.ops_ud = &prod_ctx;
@@ -2897,16 +2996,26 @@ static int deploy_run_impl(deploy_env *env) {
         }
         snprintf(env->tag, sizeof(env->tag), "%s", env->tag_arg);
     } else {
-        rc = ops->git_provenance(ud, repo_root, env->allow_dirty, env->tag,
-                                 sizeof(env->tag), env->commit,
-                                 sizeof(env->commit));
+        {
+            /*
+             * A dirty tree is tolerated only for rollback (--tag) or
+             * --skip-build. A fresh stamped deploy must never build from a
+             * dirty checkout, so --allow-dirty has no effect there.
+             */
+            int provenance_allow_dirty =
+                env->allow_dirty && (rollback || env->skip_build);
+
+            rc = ops->git_provenance(ud, repo_root, provenance_allow_dirty,
+                                     env->tag, sizeof(env->tag), env->commit,
+                                     sizeof(env->commit));
+        }
         if (rc != 0) {
             /* The production provenance stage emits the ambiguity diagnostic
              * itself so it can name every offending tag (F14). */
             if (rc != CLI_EXIT_USAGE) {
                 fprintf(env->err,
                         "stackctl: provenance gate failed (annotated vX.Y.Z "
-                        "tag on HEAD and origin)\n");
+                        "tag on HEAD and all configured remotes)\n");
             }
             return rc;
         }
@@ -2914,8 +3023,6 @@ static int deploy_run_impl(deploy_env *env) {
             fprintf(env->err, "stackctl: HEAD has no vX.Y.Z release tag\n");
             return CLI_EXIT_VERIFY;
         }
-        prod_ctx.tag = env->tag;
-        prod_ctx.commit = env->commit;
         if (env->skip_build == 0) {
             rc = ops->freshness(ud, repo_root, targets);
             if (rc != 0) {

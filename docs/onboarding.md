@@ -37,7 +37,7 @@ Before you start, confirm you have:
 - an existing EC2 key pair and its private key on the operator machine (stackctl
   never creates key pairs);
 - a git remote with **annotated** `vX.Y.Z` tags, because `deploy` checks that the
-  tag exists on both `HEAD` and `origin`;
+  tag exists on `HEAD` and on every configured remote;
 - a Namecheap domain and host for DDNS, plus the DDNS password;
 - an AMI (or a pinned AMI id) with `sshd`, `aws-cli`, and your runtime; the box
   pulls its bundle from S3 with the instance role;
@@ -169,6 +169,7 @@ DDNS_ONBOX=false
 RELEASE_TARGETS=//app:deploy.tar.gz
 ENABLE_CI_USER=false
 BAZEL_COMMAND=bazel
+# BAZEL_RELEASE_CONFIG=release
 ```
 
 Rules that catch new maintainers:
@@ -317,19 +318,20 @@ does not push it anywhere.
 ```bash
 git tag -a v0.1.0 -m "demo v0.1.0"
 git push origin v0.1.0
+# Also push the tag to every other configured remote, e.g. github.
 bazel run //deploy/aws:stackctl -- deploy --dry-run
 bazel run //deploy/aws:stackctl -- deploy
 ```
 
 The pipeline is:
 
-1. provenance gate (annotated tag on `HEAD` and on `origin` at the same commit;
-   `--allow-dirty` relaxes the dirty tree, not the remote tag);
+1. provenance gate (exactly one annotated tag on `HEAD` and on every configured
+   remote at the same commit; `--allow-dirty` relaxes the dirty tree only for
+   rollback/`--skip-build`, never the remote tag);
 2. freshness gate (exit 6 when the built artifact is stale or unbuilt). stackctl
-   resolves the tag/commit itself and passes them to Bazel as
-   `--action_env=GIT_TAG=<tag> --action_env=GIT_COMMIT=<commit>` for both the
-   cquery enumeration and `build --check_up_to_date`; the stamped build must use
-   the same values, and publish enumeration sees that same stamped configuration;
+   passes `BAZEL_RELEASE_CONFIG` (default `release`) to Bazel as
+   `--config=<value>` for the cquery enumeration, `build --check_up_to_date`, and
+   publish enumeration; the stamped build must use the same config;
 3. identity guard: the caller ARN must end in `:user/<project>`; an
    `assumed-role` ARN is rejected with exit 3 before any mutation;
 4. publish `releases/<tag>/` with `.sha256` sidecars uploaded before objects and

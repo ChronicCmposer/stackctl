@@ -71,8 +71,9 @@ void config_free(stackctl_config *cfg);
  * key is unset; optional keys with documented defaults return their default
  * (ROOT_VOLUME_TYPE=gp3, SSH_USER=ec2-user, ENABLE_SPOT_ALERTS=false,
  * DDNS_ONBOX=false, IP_ECHO_URL=https://checkip.amazonaws.com,
- * BAZEL_COMMAND=bazel, SETUP_ENTRYPOINT=deploy.sh, SSH_PORT=22). REGION,
- * PROJECT and ARCH return the validated values.
+ * BAZEL_COMMAND=bazel, BAZEL_RELEASE_CONFIG=release,
+ * SETUP_ENTRYPOINT=deploy.sh, SSH_PORT=22). REGION, PROJECT and ARCH return
+ * the validated values.
  */
 const char *config_get(const stackctl_config *cfg, const char *key);
 const char *config_region(const stackctl_config *cfg);
@@ -92,6 +93,14 @@ const char *const *config_arch_list(const stackctl_config *cfg);
  */
 const char *config_image_builder_parent_image(const stackctl_config *cfg);
 const char *config_permissions_boundary_arn(const stackctl_config *cfg);
+
+/*
+ * Validate BAZEL_RELEASE_CONFIG: one or more comma-separated Bazel config
+ * names matching [A-Za-z0-9._-]+, at most 256 characters. Empty strings, empty
+ * fields and shell metacharacters are rejected. Returns 1 when valid, 0
+ * otherwise.
+ */
+int config_bazel_release_config_is_valid(const char *value);
 
 /*
  * Parsed ingress rules (CONTRACT C3). Each getter returns the rule count and,

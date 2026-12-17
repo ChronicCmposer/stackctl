@@ -72,7 +72,8 @@ static const char *const known_keys[] = {
     "SERVICE_UNIT",       "SSH_PORT",          "OPERATOR_CIDR",
     "IP_ECHO_URL",        "INGRESS_TCP",       "INGRESS_UDP",
     "DDNS_HOST",          "DDNS_DOMAIN",       "DDNS_ONBOX",
-    "RELEASE_TARGETS",    "BAZEL_COMMAND",     "ENABLE_CI_USER",
+    "RELEASE_TARGETS",    "BAZEL_COMMAND",     "BAZEL_RELEASE_CONFIG",
+    "ENABLE_CI_USER",
     "TEMPLATE_OVERRIDE",  "IMAGE_BUILDER_PARENT_IMAGE",
     "PERMISSIONS_BOUNDARY_ARN", "LOG_SOURCE_SPEC", NULL,
 };
@@ -105,6 +106,9 @@ static const char *default_for(const char *key) {
     if (strcmp(key, "BAZEL_COMMAND") == 0) {
         return "bazel";
     }
+    if (strcmp(key, "BAZEL_RELEASE_CONFIG") == 0) {
+        return "release";
+    }
     if (strcmp(key, "SETUP_ENTRYPOINT") == 0) {
         return "deploy.sh";
     }
@@ -112,6 +116,42 @@ static const char *default_for(const char *key) {
         return "22";
     }
     return NULL;
+}
+
+/*
+ * Validate BAZEL_RELEASE_CONFIG: one or more comma-separated Bazel config
+ * names, each matching [A-Za-z0-9._-]+. Empty values and empty fields are
+ * rejected so an unstamped release can never happen by accident.
+ */
+int config_bazel_release_config_is_valid(const char *value) {
+    const char *field;
+    size_t len;
+
+    if (value == NULL || value[0] == '\0') {
+        return 0;
+    }
+    len = strlen(value);
+    if (len > 256) {
+        return 0;
+    }
+    field = value;
+    for (const char *p = value;; p++) {
+        if (*p == ',' || *p == '\0') {
+            if (p == field) {
+                return 0;
+            }
+            if (*p == '\0') {
+                return 1;
+            }
+            field = p + 1;
+            continue;
+        }
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' ||
+              *p == '.')) {
+            return 0;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -894,6 +934,15 @@ static int validate_config(const config_envfile *env, int region_explicit,
     if (config_envfile_get(env, "TEMPLATE_OVERRIDE") != NULL &&
         config_envfile_get(env, "TEMPLATE_OVERRIDE")[0] == '\0') {
         return cfg_error(EINVAL, "TEMPLATE_OVERRIDE must not be empty");
+    }
+    if (config_envfile_get(env, "BAZEL_RELEASE_CONFIG") != NULL &&
+        !config_bazel_release_config_is_valid(
+            config_envfile_get(env, "BAZEL_RELEASE_CONFIG"))) {
+        return cfg_error(
+            EINVAL,
+            "BAZEL_RELEASE_CONFIG must be a non-empty comma list of Bazel "
+            "config names matching [A-Za-z0-9._-]+ (at most 256 "
+            "characters; default release)");
     }
 
     /* Comma lists. */

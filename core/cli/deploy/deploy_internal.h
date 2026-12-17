@@ -44,7 +44,7 @@ typedef struct deploy_ops {
                              const char *targets);
     /* Provenance: fills `tag` and the validated HEAD `commit` on success;
      * returns 0, CLI_EXIT_USAGE (ambiguous) or CLI_EXIT_VERIFY
-     * (missing/remote/annotated/dirty/bad commit). */
+     * (missing/annotated/dirty/all-remotes/bad commit). */
     int (*git_provenance)(void *ud, const char *repo_root, int allow_dirty,
                           char *tag, size_t tag_cap, char *commit,
                           size_t commit_cap);
@@ -284,29 +284,32 @@ int deploy_cheap_verify_manifest_for_test(const char *bucket, const char *tag,
                                           char *manifest);
 
 /* Test-only: the production freshness seam, so tests drive the real bazel
- * command construction (cquery set expression + build target list) against a
- * fake `bazel` on disk rather than an injected stub. */
+ * command construction (release --config flag, cquery set expression + build
+ * target list) against a fake `bazel` on disk rather than an injected stub.
+ * `release_config` is the BAZEL_RELEASE_CONFIG value. */
 int deploy_prod_freshness_for_test(const char *repo_root, const char *bazel,
-                                   const char *targets, const char *tag,
-                                   const char *commit);
+                                   const char *targets,
+                                   const char *release_config);
 
 /* Test-only: the production publish cquery seam, capturing the output paths of
- * the real `bazel cquery --output=files` invocation. */
+ * the real `bazel cquery --output=files` invocation with the release config. */
 int deploy_prod_cquery_files_for_test(const char *repo_root, const char *bazel,
-                                      const char *targets, const char *tag,
-                                      const char *commit, char **paths_out);
+                                      const char *targets,
+                                      const char *release_config,
+                                      char **paths_out);
 
 /* Test-only: run the production publish preflight and then take its cached
  * artifact list through the publish reuse path, proving cquery runs once. */
 int deploy_prod_publish_paths_after_preflight_for_test(
     const char *repo_root, const char *bazel, const char *targets,
-    const char *tag, const char *commit, char **paths_out);
+    const char *release_config, char **paths_out);
 
 /* Test-only: the production publish preflight, driving the real cquery. */
 int deploy_prod_preflight_publish_for_test(const char *repo_root,
                                            const char *bazel,
-                                           const char *targets, const char *tag,
-                                           const char *commit, FILE *err);
+                                           const char *targets,
+                                           const char *release_config,
+                                           FILE *err);
 
 /* Test-only: drive the production publish path (partial-prefix wipe, sidecar +
  * object PUTs, manifest PUT) with an injected S3 client and diagnostics

@@ -119,7 +119,7 @@ phase. Two dependencies are explicit:
 ### Phase 3 — Deploy pipeline cutover
 
 1. Switch release commands to `stackctl deploy` and push an annotated `vX.Y.Z`
-   tag to `origin`.
+   tag to every configured remote (for example `origin` and `github`).
 2. Publish the first stackctl release as `releases/<tag>/` with sidecars and a
    manifest. Old unversioned prefixes stay in place and read-only.
 3. Point CI at the new release prefix (`RELEASE_PREFIXES`) and update the CI key

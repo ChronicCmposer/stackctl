@@ -64,6 +64,8 @@ typedef struct fake {
     int trace_count;
 
     int provenance_rc;
+    int provenance_calls;
+    int last_allow_dirty;
     int preflight_local_rc;
     int preflight_publish_rc;
     int preflight_local_calls;
@@ -246,7 +248,8 @@ static int fake_provenance(void *ud, const char *repo_root, int allow_dirty,
     fake *f = ud;
 
     (void)repo_root;
-    (void)allow_dirty;
+    f->provenance_calls++;
+    f->last_allow_dirty = allow_dirty;
     trace(f, TRACE_PROVENANCE);
     if (f->provenance_rc != 0) {
         return f->provenance_rc;
@@ -1417,7 +1420,7 @@ static void test_prod_publish_preflight_rejects_empty_set(void) {
     CHECK(err != NULL, "empty preflight stderr opens");
     if (err != NULL) {
         rc = deploy_prod_preflight_publish_for_test(
-            repo_root, bazel_path, "//:tar", TEST_TAG, TEST_COMMIT, err);
+            repo_root, bazel_path, "//:tar", "release", err);
         CHECK(rc == CLI_EXIT_FRESHNESS,
               "an empty artifact set is rejected as stale/freshness");
         CHECK(stream_contains(err, "no release artifacts"),
@@ -2643,6 +2646,7 @@ static void test_prod_provenance_resolves_tag_and_commit(void) {
             "  cat-file) printf 'tag\\n' ;;\n"
             "  status) : ;;\n"
             "  rev-parse) printf '%%s\\n' '%s' ;;\n"
+            "  remote) printf 'origin\\ngithub\\n' ;;\n"
             "  ls-remote)\n"
             "    printf '%%s\\trefs/tags/v1.2.3\\n' '%s'\n"
             "    printf '%%s\\trefs/tags/v1.2.3^{}\\n' '%s' ;;\n"
@@ -2675,6 +2679,275 @@ static void test_prod_provenance_resolves_tag_and_commit(void) {
     }
     (void)unlink(git_path);
     (void)rmdir(dir);
+}
+
+static int write_fake_git(const char *dir, const char *body) {
+    char git_path[PATH_MAX];
+    FILE *script;
+
+    snprintf(git_path, sizeof(git_path), "%s/git", dir);
+    script = fopen(git_path, "w");
+    if (script == NULL) {
+        return -1;
+    }
+    fputs(body, script);
+    if (fclose(script) != 0) {
+        return -1;
+    }
+    return chmod(git_path, 0755) == 0 ? 0 : -1;
+}
+
+/* One unsynced remote among several must fail verification and name it. */
+static void test_prod_provenance_one_remote_unsynced_fails(void) {
+    char template[] = "/tmp/stackctl-provenance-remote-XXXXXX";
+    char *dir = mkdtemp(template);
+    char *saved_path;
+    char tag[128] = {0};
+    char commit[65] = {0};
+    FILE *captured;
+    int saved_stderr;
+    int rc = 0;
+
+    CHECK(dir != NULL, "provenance remote fixture dir");
+    if (dir == NULL) {
+        return;
+    }
+    CHECK(write_fake_git(
+              dir,
+              "#!/bin/sh\n"
+              "shift 2\n"
+              "case \"$1\" in\n"
+              "  tag) printf 'v1.2.3\\n' ;;\n"
+              "  cat-file) printf 'tag\\n' ;;\n"
+              "  status) : ;;\n"
+              "  rev-parse) printf '%s\\n' '" TEST_COMMIT "' ;;\n"
+              "  remote) printf 'origin\\ngithub\\n' ;;\n"
+              "  ls-remote)\n"
+              "    if [ \"$2\" = github ]; then\n"
+              "      printf '%s\\trefs/tags/v1.2.3\\n' '" TEST_COMMIT "'\n"
+              "    else\n"
+              "      printf '%s\\trefs/tags/v1.2.3\\n' '" TEST_COMMIT "'\n"
+              "      printf '%s\\trefs/tags/v1.2.3^{}\\n' '" TEST_COMMIT "'\n"
+              "    fi ;;\n"
+              "  *) exit 1 ;;\n"
+              "esac\n") == 0,
+          "provenance remote fake git writes");
+    saved_path = getenv("PATH");
+    {
+        char path[PATH_MAX * 2];
+
+        snprintf(path, sizeof(path), "%s:%s", dir,
+                 saved_path != NULL ? saved_path : "");
+        CHECK(setenv("PATH", path, 1) == 0, "PATH points at fake git");
+    }
+    captured = tmpfile();
+    CHECK(captured != NULL, "stderr capture opens");
+    saved_stderr = dup(STDERR_FILENO);
+    CHECK(saved_stderr >= 0, "stderr saved");
+    if (captured != NULL && saved_stderr >= 0) {
+        CHECK(dup2(fileno(captured), STDERR_FILENO) >= 0, "stderr redirected");
+        rc = deploy_prod_provenance_for_test(dir, 0, tag, sizeof(tag), commit,
+                                             sizeof(commit));
+        fflush(stderr);
+        CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0, "stderr restored");
+        close(saved_stderr);
+        CHECK(rc == CLI_EXIT_VERIFY,
+              "an unsynced remote fails provenance verification");
+        CHECK(stream_contains(captured, "github"),
+              "diagnostic names the failing remote");
+        fclose(captured);
+    } else {
+        if (saved_stderr >= 0) {
+            close(saved_stderr);
+        }
+        if (captured != NULL) {
+            fclose(captured);
+        }
+    }
+    if (saved_path != NULL) {
+        CHECK(setenv("PATH", saved_path, 1) == 0, "PATH restored");
+    } else {
+        unsetenv("PATH");
+    }
+    {
+        char git_path[PATH_MAX];
+
+        snprintf(git_path, sizeof(git_path), "%s/git", dir);
+        (void)unlink(git_path);
+    }
+    (void)rmdir(dir);
+}
+
+/* No configured remotes means the tag cannot be proven published. */
+static void test_prod_provenance_no_remotes_fails(void) {
+    char template[] = "/tmp/stackctl-provenance-noremote-XXXXXX";
+    char *dir = mkdtemp(template);
+    char *saved_path;
+    char tag[128] = {0};
+    char commit[65] = {0};
+    FILE *captured;
+    int saved_stderr;
+    int rc = 0;
+
+    CHECK(dir != NULL, "provenance no-remote fixture dir");
+    if (dir == NULL) {
+        return;
+    }
+    CHECK(write_fake_git(
+              dir,
+              "#!/bin/sh\n"
+              "shift 2\n"
+              "case \"$1\" in\n"
+              "  tag) printf 'v1.2.3\\n' ;;\n"
+              "  cat-file) printf 'tag\\n' ;;\n"
+              "  status) : ;;\n"
+              "  rev-parse) printf '%s\\n' '" TEST_COMMIT "' ;;\n"
+              "  remote) : ;;\n"
+              "  *) exit 1 ;;\n"
+              "esac\n") == 0,
+          "provenance no-remote fake git writes");
+    saved_path = getenv("PATH");
+    {
+        char path[PATH_MAX * 2];
+
+        snprintf(path, sizeof(path), "%s:%s", dir,
+                 saved_path != NULL ? saved_path : "");
+        CHECK(setenv("PATH", path, 1) == 0, "PATH points at fake git");
+    }
+    captured = tmpfile();
+    CHECK(captured != NULL, "stderr capture opens");
+    saved_stderr = dup(STDERR_FILENO);
+    CHECK(saved_stderr >= 0, "stderr saved");
+    if (captured != NULL && saved_stderr >= 0) {
+        CHECK(dup2(fileno(captured), STDERR_FILENO) >= 0, "stderr redirected");
+        rc = deploy_prod_provenance_for_test(dir, 0, tag, sizeof(tag), commit,
+                                             sizeof(commit));
+        fflush(stderr);
+        CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0, "stderr restored");
+        close(saved_stderr);
+        CHECK(rc == CLI_EXIT_VERIFY,
+              "no configured remotes fails provenance verification");
+        CHECK(stream_contains(captured, "no git remotes"),
+              "diagnostic explains the missing remotes");
+        fclose(captured);
+    } else {
+        if (saved_stderr >= 0) {
+            close(saved_stderr);
+        }
+        if (captured != NULL) {
+            fclose(captured);
+        }
+    }
+    if (saved_path != NULL) {
+        CHECK(setenv("PATH", saved_path, 1) == 0, "PATH restored");
+    } else {
+        unsetenv("PATH");
+    }
+    {
+        char git_path[PATH_MAX];
+
+        snprintf(git_path, sizeof(git_path), "%s/git", dir);
+        (void)unlink(git_path);
+    }
+    (void)rmdir(dir);
+}
+
+/* Dirty-tree policy: reject by default, allow only when allow_dirty is set
+ * (which the orchestrator wires only for rollback/--skip-build). */
+static void test_prod_provenance_dirty_tree_allow_disallow(void) {
+    char template[] = "/tmp/stackctl-provenance-dirty-XXXXXX";
+    char *dir = mkdtemp(template);
+    char *saved_path;
+    char tag[128] = {0};
+    char commit[65] = {0};
+    int rc;
+
+    CHECK(dir != NULL, "provenance dirty fixture dir");
+    if (dir == NULL) {
+        return;
+    }
+    CHECK(write_fake_git(
+              dir,
+              "#!/bin/sh\n"
+              "shift 2\n"
+              "case \"$1\" in\n"
+              "  tag) printf 'v1.2.3\\n' ;;\n"
+              "  cat-file) printf 'tag\\n' ;;\n"
+              "  status) printf ' M dirty-file\\n' ;;\n"
+              "  rev-parse) printf '%s\\n' '" TEST_COMMIT "' ;;\n"
+              "  remote) printf 'origin\\n' ;;\n"
+              "  ls-remote)\n"
+              "    printf '%s\\trefs/tags/v1.2.3\\n' '" TEST_COMMIT "'\n"
+              "    printf '%s\\trefs/tags/v1.2.3^{}\\n' '" TEST_COMMIT "' ;;\n"
+              "  *) exit 1 ;;\n"
+              "esac\n") == 0,
+          "provenance dirty fake git writes");
+    saved_path = getenv("PATH");
+    {
+        char path[PATH_MAX * 2];
+
+        snprintf(path, sizeof(path), "%s:%s", dir,
+                 saved_path != NULL ? saved_path : "");
+        CHECK(setenv("PATH", path, 1) == 0, "PATH points at fake git");
+    }
+
+    rc = deploy_prod_provenance_for_test(dir, 0, tag, sizeof(tag), commit,
+                                         sizeof(commit));
+    CHECK(rc == CLI_EXIT_VERIFY, "dirty tree rejected without allow_dirty");
+    rc = deploy_prod_provenance_for_test(dir, 1, tag, sizeof(tag), commit,
+                                         sizeof(commit));
+    CHECK(rc == 0, "dirty tree accepted with allow_dirty");
+    CHECK(strcmp(tag, TEST_TAG) == 0, "allow_dirty still resolves the tag");
+
+    if (saved_path != NULL) {
+        CHECK(setenv("PATH", saved_path, 1) == 0, "PATH restored");
+    } else {
+        unsetenv("PATH");
+    }
+    {
+        char git_path[PATH_MAX];
+
+        snprintf(git_path, sizeof(git_path), "%s/git", dir);
+        (void)unlink(git_path);
+    }
+    (void)rmdir(dir);
+}
+
+/* --allow-dirty is ignored for a fresh stamped deploy (no --tag, no
+ * --skip-build); --skip-build makes it effective. */
+static void test_fresh_deploy_ignores_allow_dirty_without_skip_build(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    env = make_env(&f, cfg, &fx);
+    env.allow_dirty = 1;
+    CHECK(deploy_run(&env) == CLI_EXIT_OK, "fresh deploy with flag succeeds");
+    CHECK(f.provenance_calls == 1, "provenance ran once");
+    CHECK(f.last_allow_dirty == 0,
+          "fresh stamped deploy passes allow_dirty=0 to provenance");
+    config_free(cfg);
+}
+
+static void test_skip_build_honors_allow_dirty(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+
+    fixture_init(&fx);
+    cfg = load_config(&fx);
+    env = make_env(&f, cfg, &fx);
+    env.allow_dirty = 1;
+    env.skip_build = 1;
+    CHECK(deploy_run(&env) == CLI_EXIT_OK, "skip-build with flag succeeds");
+    CHECK(f.provenance_calls == 1, "provenance ran once");
+    CHECK(f.last_allow_dirty == 1,
+          "skip-build passes allow_dirty=1 to provenance");
+    config_free(cfg);
 }
 
 /* F15: rollback of a pruned tag lists the manifest-bearing releases. */
@@ -2857,8 +3130,7 @@ static void test_prod_freshness_builds_valid_bazel_commands(void) {
           "fake bazel script writes");
 
     rc = deploy_prod_freshness_for_test(repo_root, bazel_path,
-                                        "//:a,//:b,//:c", TEST_TAG,
-                                        TEST_COMMIT);
+                                        "//:a,//:b,//:c", "release");
     CHECK(rc == 0, "production freshness accepts multiple targets");
     captured = read_text_file(capture_path);
     CHECK(captured != NULL, "captured bazel argv reads");
@@ -2873,14 +3145,27 @@ static void test_prod_freshness_builds_valid_bazel_commands(void) {
                   strstr(captured, "ARG://:b\n") != NULL &&
                   strstr(captured, "ARG://:c\n") != NULL,
               "build receives space-separated targets");
-        CHECK(count_substr(captured,
-                           "ARG:--action_env=GIT_TAG=" TEST_TAG "\n") == 2,
-              "both cquery and build receive the resolved GIT_TAG");
-        CHECK(count_substr(captured,
-                           "ARG:--action_env=GIT_COMMIT=" TEST_COMMIT "\n") ==
-                  2,
-              "both cquery and build receive the resolved GIT_COMMIT");
+        CHECK(count_substr(captured, "ARG:--config=release\n") == 2,
+              "both cquery and build receive --config=release");
+        CHECK(strstr(captured, "--action_env=") == NULL,
+              "freshness no longer injects action-env provenance");
         CHECK(strchr(captured, ',') == NULL, "no comma reaches bazel");
+        free(captured);
+    }
+
+    /* A non-default config (including comma-separated Bazel configs) reaches
+     * both invocations verbatim as one --config flag. */
+    (void)unlink(capture_path);
+    rc = deploy_prod_freshness_for_test(repo_root, bazel_path,
+                                        "//:a,//:b,//:c", "release,ci");
+    CHECK(rc == 0, "production freshness accepts a custom release config");
+    captured = read_text_file(capture_path);
+    CHECK(captured != NULL, "captured custom bazel argv reads");
+    if (captured != NULL) {
+        CHECK(count_substr(captured, "ARG:--config=release,ci\n") == 2,
+              "both cquery and build receive the custom release config");
+        CHECK(strstr(captured, "--action_env=") == NULL,
+              "custom config freshness injects no action env");
         free(captured);
     }
 
@@ -2911,10 +3196,10 @@ static void test_tag_is_semver_contract(void) {
           "the v prefix is required");
 }
 
-/* A stamped build run by the consumer only accepts the exact tag/commit pair;
- * the freshness gate must supply both or fail before bazel starts. */
-static void test_prod_freshness_requires_provenance_env(void) {
-    char template[] = "/tmp/stackctl-freshness-env-XXXXXX";
+/* The release gate must always pass a valid --config flag (default release or
+ * a configured name) and fail before bazel starts on an empty/malformed value. */
+static void test_prod_freshness_requires_release_config(void) {
+    char template[] = "/tmp/stackctl-freshness-config-XXXXXX";
     char *dir = mkdtemp(template);
     char bazel_path[PATH_MAX];
     char repo_root[PATH_MAX];
@@ -2922,14 +3207,14 @@ static void test_prod_freshness_requires_provenance_env(void) {
     FILE *script;
     int rc;
 
-    CHECK(dir != NULL, "freshness env fixture dir");
+    CHECK(dir != NULL, "freshness config fixture dir");
     if (dir == NULL) {
         return;
     }
     snprintf(bazel_path, sizeof(bazel_path), "%s/bazel", dir);
     snprintf(repo_root, sizeof(repo_root), "%s/repo", dir);
     snprintf(marker_path, sizeof(marker_path), "%s/ran", dir);
-    CHECK(mkdir(repo_root, 0700) == 0, "freshness env repo root created");
+    CHECK(mkdir(repo_root, 0700) == 0, "freshness config repo root created");
 
     script = fopen(bazel_path, "w");
     CHECK(script != NULL, "strict fake bazel opens");
@@ -2941,39 +3226,42 @@ static void test_prod_freshness_requires_provenance_env(void) {
     fprintf(script,
             "#!/bin/sh\n"
             ": > '%s'\n"
-            "have_tag=0\n"
-            "have_commit=0\n"
+            "have_config=0\n"
             "for arg in \"$@\"; do\n"
             "  case \"$arg\" in\n"
-            "    --action_env=GIT_TAG=*) have_tag=1 ;;\n"
-            "    --action_env=GIT_COMMIT=*) have_commit=1 ;;\n"
+            "    --config=release,ci) have_config=1 ;;\n"
             "  esac\n"
             "done\n"
-            "[ \"$have_tag\" -eq 1 ] && [ \"$have_commit\" -eq 1 ] || exit 1\n"
+            "[ \"$have_config\" -eq 1 ] || exit 1\n"
             "exit 0\n",
             marker_path);
     CHECK(fclose(script) == 0, "strict fake bazel closes");
     CHECK(chmod(bazel_path, 0755) == 0, "strict fake bazel executable");
 
-    rc = deploy_prod_freshness_for_test(repo_root, bazel_path, "//:a", TEST_TAG,
-                                        TEST_COMMIT);
-    CHECK(rc == 0, "stamped freshness call passes both action-env flags");
-    CHECK(access(marker_path, F_OK) == 0, "bazel ran for valid provenance");
+    rc = deploy_prod_freshness_for_test(repo_root, bazel_path, "//:a",
+                                        "release,ci");
+    CHECK(rc == 0, "freshness passes the configured release config");
+    CHECK(access(marker_path, F_OK) == 0, "bazel ran for valid config");
     (void)unlink(marker_path);
 
-    rc = deploy_prod_freshness_for_test(repo_root, bazel_path, "//:a", "v1.2",
-                                        TEST_COMMIT);
+    rc = deploy_prod_freshness_for_test(repo_root, bazel_path, "//:a",
+                                        "release");
     CHECK(rc == CLI_EXIT_FRESHNESS,
-          "an invalid tag fails freshness before bazel runs");
-    CHECK(access(marker_path, F_OK) != 0,
-          "bazel did not run for an invalid tag");
+          "a wrong config fails freshness because fake bazel rejects it");
+    (void)unlink(marker_path);
 
-    rc = deploy_prod_freshness_for_test(repo_root, bazel_path, "//:a", TEST_TAG,
-                                        "NOT-A-COMMIT");
+    rc = deploy_prod_freshness_for_test(repo_root, bazel_path, "//:a", "");
     CHECK(rc == CLI_EXIT_FRESHNESS,
-          "an invalid commit fails freshness before bazel runs");
+          "an empty config fails freshness before bazel runs");
     CHECK(access(marker_path, F_OK) != 0,
-          "bazel did not run for an invalid commit");
+          "bazel did not run for an empty config");
+
+    rc = deploy_prod_freshness_for_test(repo_root, bazel_path, "//:a",
+                                        "release;id");
+    CHECK(rc == CLI_EXIT_FRESHNESS,
+          "a malformed config fails freshness before bazel runs");
+    CHECK(access(marker_path, F_OK) != 0,
+          "bazel did not run for a malformed config");
 
     (void)unlink(bazel_path);
     (void)rmdir(repo_root);
@@ -3002,7 +3290,7 @@ static void test_prod_publish_cquery_uses_set_expr(void) {
           "publish fake bazel script writes");
 
     rc = deploy_prod_cquery_files_for_test(repo_root, bazel_path, "//:a,//:b",
-                                           TEST_TAG, TEST_COMMIT, &paths);
+                                           "release", &paths);
     CHECK(rc == 0, "production publish cquery succeeds");
     CHECK(paths != NULL && strstr(paths, "/tmp/fake-artifact") != NULL,
           "publish cquery returns the artifact paths");
@@ -3016,12 +3304,10 @@ static void test_prod_publish_cquery_uses_set_expr(void) {
               "publish requests output=files");
         CHECK(strstr(captured, "ARG:set(//:a //:b)\n") != NULL,
               "publish cquery receives one set() expression");
-        CHECK(strstr(captured, "ARG:--action_env=GIT_TAG=" TEST_TAG "\n") !=
-                  NULL,
-              "publish cquery receives the resolved GIT_TAG");
-        CHECK(strstr(captured, "ARG:--action_env=GIT_COMMIT=" TEST_COMMIT
-                               "\n") != NULL,
-              "publish cquery receives the resolved GIT_COMMIT");
+        CHECK(strstr(captured, "ARG:--config=release\n") != NULL,
+              "publish cquery receives --config=release");
+        CHECK(strstr(captured, "--action_env=") == NULL,
+              "publish cquery injects no action env");
         CHECK(strchr(captured, ',') == NULL, "no comma reaches publish bazel");
         free(captured);
     }
@@ -3059,7 +3345,7 @@ static void test_prod_preflight_artifacts_reused_for_publish(void) {
           "publish reuse fake bazel writes");
 
     rc = deploy_prod_publish_paths_after_preflight_for_test(
-        repo_root, bazel_path, "//:tar", TEST_TAG, TEST_COMMIT, &paths);
+        repo_root, bazel_path, "//:tar", "release", &paths);
     CHECK(rc == 0, "publish takes the preflight artifact list");
     CHECK(paths != NULL && strstr(paths, artifact_path) != NULL,
           "reused artifact list is the validated preflight set");
@@ -3135,7 +3421,7 @@ static void test_prod_cquery_resolves_paths_against_repo_root(void) {
           "cquery resolve fake bazel script writes");
 
     rc = deploy_prod_cquery_files_for_test(repo_root, bazel_path, "//:tar",
-                                           TEST_TAG, TEST_COMMIT, &paths);
+                                           "release", &paths);
     CHECK(rc == 0, "cquery enumeration succeeds");
     snprintf(expected, sizeof(expected), "%s/%s\n%s\n", repo_root, relative,
              abs_artifact);
@@ -3428,7 +3714,7 @@ int main(void) {
     test_prod_aws_init_installs_abort_hook();
     test_prod_freshness_builds_valid_bazel_commands();
     test_tag_is_semver_contract();
-    test_prod_freshness_requires_provenance_env();
+    test_prod_freshness_requires_release_config();
     test_prod_publish_cquery_uses_set_expr();
     test_prod_preflight_artifacts_reused_for_publish();
     test_prod_cquery_resolves_paths_against_repo_root();
@@ -3441,6 +3727,11 @@ int main(void) {
     test_ambiguous_tag_error_marks_truncation();
     test_prod_provenance_ambiguous_names_tags();
     test_prod_provenance_resolves_tag_and_commit();
+    test_prod_provenance_one_remote_unsynced_fails();
+    test_prod_provenance_no_remotes_fails();
+    test_prod_provenance_dirty_tree_allow_disallow();
+    test_fresh_deploy_ignores_allow_dirty_without_skip_build();
+    test_skip_build_honors_allow_dirty();
     test_rollback_missing_lists_available_releases();
     test_collect_release_tags_needs_manifest();
     test_wait_stack_signal_diagnostic();

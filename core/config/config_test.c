@@ -443,6 +443,8 @@ static void test_valid_basic(void) {
     CHECK(strcmp(config_get(cfg, "ROOT_VOLUME_TYPE"), "gp3") == 0, "default gp3");
     CHECK(strcmp(config_get(cfg, "SSH_USER"), "ec2-user") == 0, "default user");
     CHECK(strcmp(config_get(cfg, "BAZEL_COMMAND"), "bazel") == 0, "default bazel");
+    CHECK(strcmp(config_get(cfg, "BAZEL_RELEASE_CONFIG"), "release") == 0,
+          "default release config");
     CHECK(config_get(cfg, "SERVICE_UNIT") == NULL, "unset optional is NULL");
     arch = config_arch_list(cfg);
     CHECK(arch != NULL && strcmp(arch[0], "amd64") == 0 && arch[1] == NULL,
@@ -450,6 +452,51 @@ static void test_valid_basic(void) {
     config_free(cfg);
     free(root);
     free(dir);
+}
+
+/* ------------------------------------------------------------------------- */
+/* BAZEL_RELEASE_CONFIG                                                      */
+/* ------------------------------------------------------------------------- */
+
+static void test_bazel_release_config(void) {
+    static const kv custom[] = {{"BAZEL_RELEASE_CONFIG", "release,ci"}};
+    static const kv empty[] = {{"BAZEL_RELEASE_CONFIG", ""}};
+    static const kv trailing[] = {{"BAZEL_RELEASE_CONFIG", "release,"}};
+    static const kv space[] = {{"BAZEL_RELEASE_CONFIG", "release, ci"}};
+    static const kv inject[] = {{"BAZEL_RELEASE_CONFIG", "release;id"}};
+    static const kv overlong[] = {
+        {"BAZEL_RELEASE_CONFIG",
+         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}};
+    char *root = NULL;
+    char *dir = NULL;
+    stackctl_config *cfg;
+
+    cfg = load_valid_repo("BAZEL_RELEASE_CONFIG accepts comma configs", custom,
+                          ARRAY_LEN(custom), &root, &dir);
+    CHECK(cfg != NULL, "custom release config loads");
+    if (cfg != NULL) {
+        CHECK(strcmp(config_get(cfg, "BAZEL_RELEASE_CONFIG"), "release,ci") ==
+                  0,
+              "custom release config preserved");
+    }
+    config_free(cfg);
+    free(root);
+    free(dir);
+
+    expect_invalid_msg("empty BAZEL_RELEASE_CONFIG rejected", empty,
+                       ARRAY_LEN(empty), "BAZEL_RELEASE_CONFIG");
+    expect_invalid_msg("trailing comma BAZEL_RELEASE_CONFIG rejected", trailing,
+                       ARRAY_LEN(trailing), "BAZEL_RELEASE_CONFIG");
+    expect_invalid_msg("space in BAZEL_RELEASE_CONFIG rejected", space,
+                       ARRAY_LEN(space), "BAZEL_RELEASE_CONFIG");
+    expect_invalid_msg("shell metachar in BAZEL_RELEASE_CONFIG rejected",
+                       inject, ARRAY_LEN(inject), "BAZEL_RELEASE_CONFIG");
+    expect_invalid_msg("over-long BAZEL_RELEASE_CONFIG rejected", overlong,
+                       ARRAY_LEN(overlong), "BAZEL_RELEASE_CONFIG");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1387,6 +1434,7 @@ int main(void) {
     test_envfile_enumeration();
     test_envfile_errors();
     test_valid_basic();
+    test_bazel_release_config();
     test_project_regex();
     test_project_length_bound();
     test_region_consistency();
