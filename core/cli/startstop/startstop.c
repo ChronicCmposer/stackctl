@@ -374,6 +374,13 @@ static int startstop_command(cli_ctx *ctx, startstop_action action) {
     if (ctx == NULL) {
         return CLI_EXIT_USAGE;
     }
+    rc = cli_reject_verb_for_site(
+        cli_ctx_config(ctx),
+        action == STARTSTOP_START ? "start" : "stop",
+        "site projects have no EC2 instance; use `deploy` to publish the site");
+    if (rc != CLI_EXIT_OK) {
+        return rc;
+    }
     rc = cli_ctx_parse_args(ctx, startstop_option_specs,
                             startstop_option_count, &args);
     if (rc != 0) {

@@ -62,6 +62,28 @@ int cli_fail(cli_ctx *ctx, int code, const char *fmt, ...) {
     return code;
 }
 
+int cli_project_is_site(const stackctl_config *cfg) {
+    const char *kind;
+
+    if (cfg == NULL) {
+        return 0;
+    }
+    kind = config_get(cfg, "PROJECT_KIND");
+    return kind != NULL && strcmp(kind, "site") == 0;
+}
+
+int cli_reject_verb_for_site(const stackctl_config *cfg, const char *verb,
+                             const char *hint) {
+    if (!cli_project_is_site(cfg)) {
+        return CLI_EXIT_OK;
+    }
+    return cli_fail(NULL, CLI_EXIT_USAGE,
+                    "%s is not supported for PROJECT_KIND=site; %s",
+                    verb != NULL ? verb : "this verb",
+                    hint != NULL ? hint
+                                 : "use `deploy` to publish the site");
+}
+
 int cli_rc_to_exit(int rc) {
     if (rc == 0) {
         return CLI_EXIT_OK;

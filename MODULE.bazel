@@ -7,7 +7,7 @@ built from source with the hermetic zig cc musl toolchain. See
 
 module(
     name = "stackctl",
-    version = "0.3.4",
+    version = "0.4.0",
 )
 
 # The module version above duplicates the committed VERSION file: bzlmod cannot
@@ -21,12 +21,17 @@ module(
 bazel_dep(name = "rules_cc", version = "0.2.28")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 
+# Release archive packaging (pkg_tar/pkg_files). Pinned to the same version as
+# the workspace-tools repository so the archive layout matches its convention.
+bazel_dep(name = "rules_pkg", version = "1.3.0")
+
 # bazel_skylib supplies `write_file`, a rule that emits a file with Bazel's
 # Starlark FileWriteAction (no shell, no host `cat`/`chmod`). The root
 # //:version_consistency_test uses it to materialize its check script
-# hermetically (CONTRACT Amendment 4). The version matches rules_shell's own
-# requirement, so it adds no extra fetch.
-bazel_dep(name = "bazel_skylib", version = "1.6.1")
+# hermetically (CONTRACT Amendment 4). The version matches the resolved
+# dependency graph (hermetic_cc_toolchain -> bazel_features -> bazel_skylib),
+# keeping --check_direct_dependencies clean.
+bazel_dep(name = "bazel_skylib", version = "1.9.0")
 
 # Constraint values used by the per-architecture lint-tool selects in
 # //tools/lint:BUILD.bazel (@platforms//cpu:x86_64 / aarch64).
@@ -55,6 +60,26 @@ register_toolchains(
 libaws = use_extension("//third_party/libaws:libaws-module-extension.bzl", "libaws")
 libaws.archive(name = "libaws", pin = "//third_party/libaws:pin.json")
 use_repo(libaws, "libaws")
+
+# --- workspace-tools (release provenance binaries) -------------------------
+# Shared pinned workspace-tools archives supply the `workspace_status` and
+# `publish` executables. The module extension renders an overlay BUILD for each
+# flat archive; //third_party/workspace-tools selects the host architecture and
+# materializes the binaries. The released archives are pinned by sha256.
+workspace_tools = use_extension("//third_party/workspace-tools:workspace-tools-module-extension.bzl", "workspace_tools")
+workspace_tools.archive(
+    name = "workspace-tools-amd64",
+    pin = "//third_party/workspace-tools:pin_amd64.json",
+)
+workspace_tools.archive(
+    name = "workspace-tools-arm64",
+    pin = "//third_party/workspace-tools:pin_arm64.json",
+)
+use_repo(
+    workspace_tools,
+    "workspace-tools-amd64",
+    "workspace-tools-arm64",
+)
 
 # --- vendored C dependencies ----------------------------------------------
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")

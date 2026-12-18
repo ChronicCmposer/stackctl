@@ -11,6 +11,7 @@
 #include "libaws/internal/s3_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <limits.h>
 #include <stdio.h>
@@ -56,7 +57,9 @@ enum trace_tag {
     TRACE_DELETE_CS,
     TRACE_DELETE_STACK,
     TRACE_LIVE,
-    TRACE_PRUNE
+    TRACE_PRUNE,
+    TRACE_RELEASE_FILES,
+    TRACE_PLUGIN
 };
 
 typedef struct fake {
@@ -98,6 +101,33 @@ typedef struct fake {
     int list_releases_rc;
     int list_releases_calls;
     char available_releases[256];
+
+    int release_files_rc;
+    char release_files[4096];
+    int plugin_rc;
+    int plugin_calls;
+    int plugin_dry_run;
+    char plugin_repo_root[512];
+    char plugin_bazel_command[256];
+    char plugin_release_config[128];
+    char plugin_label[256];
+    char plugin_tag[128];
+    char plugin_commit[128];
+    char plugin_region[128];
+    char plugin_project[128];
+    char plugin_config_dir[512];
+    char plugin_release_files[4096];
+    char plugin_distribution_id[256];
+    char plugin_distribution_domain[256];
+    char plugin_site_bucket[256];
+    char plugin_video_bucket[256];
+    size_t output_count;
+    char output_keys[8][128];
+    char output_values[8][512];
+    size_t old_tag_count;
+    char old_tag_keys[4][128];
+    char old_tag_values[4][257];
+    int flip_stack_on_execute;
 
     int stack_present;
     libaws_cfn_stack_status status;
@@ -404,6 +434,59 @@ static int fake_list_releases(void *ud, const char *bucket, char *out,
     return 0;
 }
 
+static int fake_resolve_release_files(void *ud, const char *repo_root,
+                                      const char *targets, char **paths_out) {
+    fake *f = ud;
+
+    (void)repo_root;
+    (void)targets;
+    trace(f, TRACE_RELEASE_FILES);
+    if (f->release_files_rc != 0) {
+        return f->release_files_rc;
+    }
+    *paths_out = strdup(f->release_files);
+    return *paths_out != NULL ? 0 : ENOMEM;
+}
+
+static int fake_run_deploy_plugin(void *ud,
+                                  const deploy_plugin_invocation *inv) {
+    fake *f = ud;
+
+    trace(f, TRACE_PLUGIN);
+    f->plugin_calls++;
+    f->plugin_dry_run = inv->dry_run;
+    snprintf(f->plugin_repo_root, sizeof(f->plugin_repo_root), "%s",
+             inv->repo_root != NULL ? inv->repo_root : "");
+    snprintf(f->plugin_bazel_command, sizeof(f->plugin_bazel_command), "%s",
+             inv->bazel_command != NULL ? inv->bazel_command : "");
+    snprintf(f->plugin_release_config, sizeof(f->plugin_release_config), "%s",
+             inv->release_config != NULL ? inv->release_config : "");
+    snprintf(f->plugin_label, sizeof(f->plugin_label), "%s",
+             inv->plugin_label != NULL ? inv->plugin_label : "");
+    snprintf(f->plugin_tag, sizeof(f->plugin_tag), "%s",
+             inv->tag != NULL ? inv->tag : "");
+    snprintf(f->plugin_commit, sizeof(f->plugin_commit), "%s",
+             inv->commit != NULL ? inv->commit : "");
+    snprintf(f->plugin_region, sizeof(f->plugin_region), "%s",
+             inv->region != NULL ? inv->region : "");
+    snprintf(f->plugin_project, sizeof(f->plugin_project), "%s",
+             inv->project != NULL ? inv->project : "");
+    snprintf(f->plugin_config_dir, sizeof(f->plugin_config_dir), "%s",
+             inv->config_dir != NULL ? inv->config_dir : "");
+    snprintf(f->plugin_release_files, sizeof(f->plugin_release_files), "%s",
+             inv->release_files != NULL ? inv->release_files : "");
+    snprintf(f->plugin_distribution_id, sizeof(f->plugin_distribution_id),
+             "%s", inv->distribution_id != NULL ? inv->distribution_id : "");
+    snprintf(f->plugin_distribution_domain,
+             sizeof(f->plugin_distribution_domain), "%s",
+             inv->distribution_domain != NULL ? inv->distribution_domain : "");
+    snprintf(f->plugin_site_bucket, sizeof(f->plugin_site_bucket), "%s",
+             inv->site_bucket != NULL ? inv->site_bucket : "");
+    snprintf(f->plugin_video_bucket, sizeof(f->plugin_video_bucket), "%s",
+             inv->video_bucket != NULL ? inv->video_bucket : "");
+    return f->plugin_rc;
+}
+
 static int fake_read_template_path(void *ud, const char *path,
                                    char **body_out) {
     fake *f = ud;
@@ -521,6 +604,49 @@ static int fake_describe(void *ud, libaws_cfn_client *client, const char *region
                      f->old_param_values[i]);
         }
     }
+    if (f->output_count > 0) {
+        size_t n = f->output_count;
+
+        out->items[0].outputs = calloc(n, sizeof(*out->items[0].outputs));
+        if (out->items[0].outputs == NULL) {
+            free(out->items[0].parameters);
+            free(out->items);
+            out->items = NULL;
+            out->count = 0;
+            return ENOMEM;
+        }
+        out->items[0].output_count = n;
+        for (size_t i = 0; i < n && i < 8; i++) {
+            snprintf(out->items[0].outputs[i].key,
+                     sizeof(out->items[0].outputs[i].key), "%s",
+                     f->output_keys[i]);
+            snprintf(out->items[0].outputs[i].value,
+                     sizeof(out->items[0].outputs[i].value), "%s",
+                     f->output_values[i]);
+        }
+    }
+    if (f->old_tag_count > 0) {
+        size_t n = f->old_tag_count;
+
+        out->items[0].tags = calloc(n, sizeof(*out->items[0].tags));
+        if (out->items[0].tags == NULL) {
+            free(out->items[0].parameters);
+            free(out->items[0].outputs);
+            free(out->items);
+            out->items = NULL;
+            out->count = 0;
+            return ENOMEM;
+        }
+        out->items[0].tag_count = n;
+        for (size_t i = 0; i < n && i < 4; i++) {
+            snprintf(out->items[0].tags[i].key,
+                     sizeof(out->items[0].tags[i].key), "%s",
+                     f->old_tag_keys[i]);
+            snprintf(out->items[0].tags[i].value,
+                     sizeof(out->items[0].tags[i].value), "%s",
+                     f->old_tag_values[i]);
+        }
+    }
     return 0;
 }
 
@@ -529,6 +655,8 @@ static void fake_stack_list_free(void *ud, libaws_cfn_stack_list *list) {
     if (list != NULL) {
         for (size_t i = 0; i < list->count; i++) {
             free(list->items[i].parameters);
+            free(list->items[i].outputs);
+            free(list->items[i].tags);
         }
         free(list->items);
         list->items = NULL;
@@ -638,6 +766,11 @@ static int fake_execute(void *ud, libaws_cfn_client *client, const char *region,
     (void)cs;
     trace(f, TRACE_EXECUTE);
     f->executed++;
+    if (f->flip_stack_on_execute != 0 &&
+        f->last_type == LIBAWS_CFN_CHANGE_SET_TYPE_CREATE) {
+        f->stack_present = 1;
+        f->status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
+    }
     return f->execute_rc;
 }
 
@@ -712,6 +845,8 @@ static deploy_ops fake_ops = {
     .delete_change_set = fake_delete_cs,
     .wait_stack = fake_wait_stack,
     .delete_stack = fake_delete_stack,
+    .resolve_release_files = fake_resolve_release_files,
+    .run_deploy_plugin = fake_run_deploy_plugin,
 };
 
 /* Fake S3 transport for the production publish diagnostics test. */
@@ -964,6 +1099,70 @@ static void fixture_write_env_custom_builder(fixture *fx, const char *tcp,
 static void fixture_write_env_custom(fixture *fx, const char *tcp,
                                      const char *udp, const char *extra) {
     fixture_write_env_custom_builder(fx, tcp, udp, "false", extra);
+}
+
+static void fixture_write_site_env(fixture *fx) {
+    fixture_write_env(
+        fx,
+        "PROJECT=demo\n"
+        "REGION=us-east-1\n"
+        "PROJECT_KIND=site\n"
+        "DOMAIN_NAMES=example.com,www.example.com\n"
+        "CERTIFICATE_ARN=arn:aws:acm:us-east-1:123456789012:certificate/abc\n"
+        "RELEASE_TARGETS=//site:site.tar.gz\n"
+        "DEPLOY_PLUGIN=//tools/site_deploy:site_deploy\n");
+}
+
+/* Install the site infra template as the consumer's deploy/stackctl-infra.yaml
+ * and create one built release file for the plugin/manifest seam. */
+static void fixture_install_site(fixture *fx, char *release_path,
+                                 size_t release_cap) {
+    fixture_install_override(fx, "deploy/stackctl-infra.yaml",
+                             "deploy/stackctl-site-infra.yaml", NULL);
+    fixture_write_site_env(fx);
+    snprintf(release_path, release_cap, "%s/site.tar.gz", fx->root);
+    write_text(release_path, "site release payload\n");
+}
+
+static void fake_set_site_outputs(fake *f) {
+    f->output_count = 4;
+    snprintf(f->output_keys[0], sizeof(f->output_keys[0]), "DistributionId");
+    snprintf(f->output_values[0], sizeof(f->output_values[0]), "EDIST123");
+    snprintf(f->output_keys[1], sizeof(f->output_keys[1]),
+             "DistributionDomainName");
+    snprintf(f->output_values[1], sizeof(f->output_values[1]),
+             "d111111abcdef8.cloudfront.net");
+    snprintf(f->output_keys[2], sizeof(f->output_keys[2]), "SiteBucketName");
+    snprintf(f->output_values[2], sizeof(f->output_values[2]),
+             "example.com");
+    snprintf(f->output_keys[3], sizeof(f->output_keys[3]), "VideoBucketName");
+    snprintf(f->output_values[3], sizeof(f->output_values[3]),
+             "example.com-video");
+}
+
+static void fake_set_prior_release_tags(fake *f, const char *tag,
+                                        const char *sha) {
+    f->old_tag_count = 2;
+    snprintf(f->old_tag_keys[0], sizeof(f->old_tag_keys[0]),
+             "stackctl:release-tag");
+    snprintf(f->old_tag_values[0], sizeof(f->old_tag_values[0]), "%s", tag);
+    snprintf(f->old_tag_keys[1], sizeof(f->old_tag_keys[1]),
+             "stackctl:release-sha");
+    snprintf(f->old_tag_values[1], sizeof(f->old_tag_values[1]), "%s", sha);
+}
+
+static int is_sha256_hex(const char *value) {
+    if (value == NULL || strlen(value) != 64) {
+        return 0;
+    }
+    for (size_t i = 0; i < 64; i++) {
+        char c = value[i];
+
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static void fixture_init(fixture *fx) {
@@ -3710,6 +3909,550 @@ static void test_existing_deploy_rejects_empty_artifact_set(void) {
     config_free(cfg);
 }
 
+
+static void test_site_first_deploy_hook_and_record(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+    char release_path[PATH_MAX];
+    char expected_sha[65];
+
+    fixture_init(&fx);
+    fixture_install_site(&fx, release_path, sizeof(release_path));
+    cfg = load_config(&fx);
+    CHECK(cfg != NULL, "site config loads");
+    if (cfg == NULL) {
+        return;
+    }
+    f.read_templates = 1;
+    f.flip_stack_on_execute = 1;
+    snprintf(f.provenance_commit, sizeof(f.provenance_commit), "%s", TEST_COMMIT);
+    fake_set_site_outputs(&f);
+    snprintf(f.release_files, sizeof(f.release_files), "%s", release_path);
+    env = make_env(&f, cfg, &fx);
+    CHECK(deploy_run(&env) == CLI_EXIT_OK, "site first deploy succeeds");
+    CHECK(strcmp(f.last_stack, "demo-infra") == 0,
+          "site deploy targets <project>-infra");
+    CHECK(fake_param_value(&f, "ProjectName") != NULL &&
+              strcmp(fake_param_value(&f, "ProjectName"), "demo") == 0,
+          "ProjectName passed");
+    CHECK(fake_param_value(&f, "CertificateArn") != NULL &&
+              strstr(fake_param_value(&f, "CertificateArn"),
+                     "certificate/abc") != NULL,
+          "CertificateArn passed");
+    CHECK(fake_param_value(&f, "DomainNames") != NULL &&
+              strcmp(fake_param_value(&f, "DomainNames"),
+                     "example.com,www.example.com") == 0,
+          "DomainNames passed");
+    CHECK(f.create_param_count > 0 &&
+              strcmp(f.create_param_values[3], "") == 0,
+          "bootstrap CREATE carries empty ReleaseTag");
+    CHECK(trace_index(&f, TRACE_AMI_RESOLVE) < 0,
+          "site deploy does not resolve AMIs");
+    CHECK(trace_index(&f, TRACE_BUCKET) < 0,
+          "site deploy does not name an artifact bucket");
+    CHECK(trace_index(&f, TRACE_PUBLISH) < 0 &&
+              trace_index(&f, TRACE_RELEASE_EXISTS) < 0,
+          "site deploy performs no S3 release publish");
+    CHECK(f.prune_calls == 0, "site deploy never prunes");
+    CHECK(trace_index(&f, TRACE_LIVE) < 0,
+          "site deploy does not count EC2 instances");
+
+    CHECK(f.plugin_calls == 1, "plugin invoked exactly once");
+    CHECK(f.plugin_dry_run == 0, "real deploy clears dry-run flag");
+    CHECK(strcmp(f.plugin_repo_root, fx.root) == 0,
+          "plugin cwd is the repo root");
+    CHECK(strcmp(f.plugin_bazel_command, "bazel") == 0,
+          "plugin uses BAZEL_COMMAND default");
+    CHECK(strcmp(f.plugin_release_config, "release") == 0,
+          "plugin uses BAZEL_RELEASE_CONFIG default");
+    CHECK(strcmp(f.plugin_label, "//tools/site_deploy:site_deploy") == 0,
+          "plugin label comes from DEPLOY_PLUGIN");
+    CHECK(strcmp(f.plugin_tag, "v1.2.3") == 0, "plugin gets STACKCTL_TAG");
+    CHECK(strcmp(f.plugin_commit, TEST_COMMIT) == 0,
+          "plugin gets STACKCTL_COMMIT");
+    CHECK(strcmp(f.plugin_region, "us-east-1") == 0,
+          "plugin gets STACKCTL_REGION");
+    CHECK(strcmp(f.plugin_project, "demo") == 0,
+          "plugin gets STACKCTL_PROJECT");
+    CHECK(strcmp(f.plugin_config_dir, fx.config_dir) == 0,
+          "plugin gets STACKCTL_CONFIG_DIR");
+    CHECK(strcmp(f.plugin_release_files, release_path) == 0,
+          "plugin gets built RELEASE_TARGETS paths");
+    CHECK(strcmp(f.plugin_distribution_id, "EDIST123") == 0,
+          "plugin gets DistributionId output");
+    CHECK(strcmp(f.plugin_distribution_domain,
+                 "d111111abcdef8.cloudfront.net") == 0,
+          "plugin gets DistributionDomainName output");
+    CHECK(strcmp(f.plugin_site_bucket, "example.com") == 0,
+          "plugin gets SiteBucketName output");
+    CHECK(strcmp(f.plugin_video_bucket, "example.com-video") == 0,
+          "plugin gets VideoBucketName output");
+
+    CHECK(trace_index(&f, TRACE_PLUGIN) >
+              trace_nth_index(&f, TRACE_EXECUTE, 1),
+          "plugin runs after the stack update executes");
+    CHECK(trace_index(&f, TRACE_PLUGIN) <
+              trace_nth_index(&f, TRACE_CREATE_CS, 2),
+          "plugin runs before the release record step");
+    CHECK(trace_count_tag(&f, TRACE_CREATE_CS) == 2,
+          "site deploy has apply and record change sets");
+
+    CHECK(fake_param_value(&f, "ReleaseTag") != NULL &&
+              strcmp(fake_param_value(&f, "ReleaseTag"), "v1.2.3") == 0,
+          "record change set passes ReleaseTag");
+    CHECK(is_sha256_hex(fake_param_value(&f, "ReleaseManifestSha256")),
+          "record change set passes a sha256 ReleaseManifestSha256");
+    CHECK(tag_value(&f, "stackctl:release-tag") != NULL &&
+              strcmp(tag_value(&f, "stackctl:release-tag"), "v1.2.3") == 0,
+          "record change set tags release-tag");
+    CHECK(tag_value(&f, "stackctl:release-sha") != NULL &&
+              strcmp(tag_value(&f, "stackctl:release-sha"),
+                     fake_param_value(&f, "ReleaseManifestSha256")) == 0,
+          "record change set tags release-sha");
+    CHECK(deploy_site_manifest_sha_for_test(release_path, expected_sha,
+                                            sizeof(expected_sha)) ==
+              CLI_EXIT_OK,
+          "site manifest sha test helper succeeds");
+    CHECK(strcmp(fake_param_value(&f, "ReleaseManifestSha256"),
+                 expected_sha) == 0,
+          "manifest sha matches the built release artifact digest");
+    config_free(cfg);
+}
+
+static void test_site_update_preserves_prior_then_records(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+    char release_path[PATH_MAX];
+    char prior_sha[65] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fixture_init(&fx);
+    fixture_install_site(&fx, release_path, sizeof(release_path));
+    cfg = load_config(&fx);
+    CHECK(cfg != NULL, "site update config loads");
+    if (cfg == NULL) {
+        return;
+    }
+    f.read_templates = 1;
+    f.stack_present = 1;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
+    snprintf(f.provenance_commit, sizeof(f.provenance_commit), "%s", TEST_COMMIT);
+    fake_set_site_outputs(&f);
+    fake_set_prior_release_tags(&f, "v1.0.0", prior_sha);
+    snprintf(f.release_files, sizeof(f.release_files), "%s", release_path);
+    env = make_env(&f, cfg, &fx);
+    CHECK(deploy_run(&env) == CLI_EXIT_OK, "site update deploy succeeds");
+    CHECK(f.plugin_calls == 1, "update deploy invokes the plugin once");
+    CHECK(fake_param_value(&f, "ReleaseTag") != NULL &&
+              strcmp(fake_param_value(&f, "ReleaseTag"), "v1.2.3") == 0,
+          "record updates ReleaseTag");
+    CHECK(tag_value(&f, "stackctl:release-tag") != NULL &&
+              strcmp(tag_value(&f, "stackctl:release-tag"), "v1.2.3") == 0,
+          "record updates release tag");
+    CHECK(trace_index(&f, TRACE_PLUGIN) >
+              trace_nth_index(&f, TRACE_EXECUTE, 1),
+          "plugin runs after the apply update");
+    config_free(cfg);
+}
+
+static void test_site_plugin_failure_fails_without_record(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+    char release_path[PATH_MAX];
+
+    fixture_init(&fx);
+    fixture_install_site(&fx, release_path, sizeof(release_path));
+    cfg = load_config(&fx);
+    CHECK(cfg != NULL, "site plugin failure config loads");
+    if (cfg == NULL) {
+        return;
+    }
+    f.read_templates = 1;
+    f.stack_present = 1;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
+    snprintf(f.provenance_commit, sizeof(f.provenance_commit), "%s", TEST_COMMIT);
+    fake_set_site_outputs(&f);
+    snprintf(f.release_files, sizeof(f.release_files), "%s", release_path);
+    f.plugin_rc = CLI_EXIT_AWS;
+    env = make_env(&f, cfg, &fx);
+    CHECK(deploy_run(&env) == CLI_EXIT_AWS,
+          "plugin non-zero exit fails the deploy");
+    CHECK(f.plugin_calls == 1, "failing plugin invoked once");
+    CHECK(trace_count_tag(&f, TRACE_CREATE_CS) == 1,
+          "plugin failure prevents the release record change set");
+    config_free(cfg);
+}
+
+static void test_site_dry_run_invokes_plugin_without_writes(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+    char release_path[PATH_MAX];
+
+    fixture_init(&fx);
+    fixture_install_site(&fx, release_path, sizeof(release_path));
+    cfg = load_config(&fx);
+    CHECK(cfg != NULL, "site dry-run config loads");
+    if (cfg == NULL) {
+        return;
+    }
+    f.read_templates = 1;
+    f.stack_present = 1;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
+    snprintf(f.provenance_commit, sizeof(f.provenance_commit), "%s", TEST_COMMIT);
+    fake_set_site_outputs(&f);
+    snprintf(f.release_files, sizeof(f.release_files), "%s", release_path);
+    env = make_env(&f, cfg, &fx);
+    env.dry_run = 1;
+    CHECK(deploy_run(&env) == CLI_EXIT_OK, "site dry-run succeeds");
+    CHECK(f.plugin_calls == 1, "dry-run invokes the plugin once");
+    CHECK(f.plugin_dry_run == 1, "dry-run passes STACKCTL_DRY_RUN=1");
+    CHECK(strcmp(f.plugin_distribution_id, "EDIST123") == 0,
+          "dry-run passes existing stack outputs");
+    CHECK(trace_count_tag(&f, TRACE_CREATE_CS) == 0,
+          "dry-run creates no change set");
+    CHECK(trace_count_tag(&f, TRACE_EXECUTE) == 0,
+          "dry-run executes nothing");
+    CHECK(f.executed == 0, "dry-run performs no stack mutation");
+    CHECK(f.prune_calls == 0 && f.published_count == 0,
+          "dry-run performs no publish or prune");
+    config_free(cfg);
+}
+
+static void test_site_gates_block_before_mutation_and_plugin(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+    char release_path[PATH_MAX];
+
+    fixture_init(&fx);
+    fixture_install_site(&fx, release_path, sizeof(release_path));
+    cfg = load_config(&fx);
+    CHECK(cfg != NULL, "site gate config loads");
+    if (cfg == NULL) {
+        return;
+    }
+    f.read_templates = 1;
+    f.stack_present = 1;
+    f.status = LIBAWS_CFN_STACK_STATUS_UPDATE_COMPLETE;
+    snprintf(f.provenance_commit, sizeof(f.provenance_commit), "%s", TEST_COMMIT);
+    fake_set_site_outputs(&f);
+    snprintf(f.release_files, sizeof(f.release_files), "%s", release_path);
+
+    /* Wrong identity blocks before any change set or plugin run. */
+    f.identity_rc = CLI_EXIT_VERIFY;
+    env = make_env(&f, cfg, &fx);
+    CHECK(deploy_run(&env) == CLI_EXIT_VERIFY,
+          "site identity mismatch exits 3");
+    CHECK(f.plugin_calls == 0 && f.executed == 0 &&
+              trace_count_tag(&f, TRACE_CREATE_CS) == 0,
+          "identity mismatch mutates nothing and skips the plugin");
+
+    /* Provenance failure (missing/multiple tags, dirty tree, unsynced remote
+     * all map through this shared gate) stops before AWS or the plugin. */
+    {
+        fake f2 = {0};
+
+        f2.read_templates = 1;
+        f2.provenance_rc = CLI_EXIT_VERIFY;
+        env = make_env(&f2, cfg, &fx);
+        CHECK(deploy_run(&env) == CLI_EXIT_VERIFY,
+              "site provenance failure exits 3");
+        CHECK(trace_index(&f2, TRACE_AWS_INIT) < 0 && f2.plugin_calls == 0,
+              "provenance failure precedes AWS and plugin");
+    }
+
+    /* Freshness failure likewise stops before AWS or the plugin. */
+    {
+        fake f3 = {0};
+
+        f3.read_templates = 1;
+        snprintf(f3.provenance_commit, sizeof(f3.provenance_commit), "%s",
+                 TEST_COMMIT);
+        f3.freshness_rc = CLI_EXIT_FRESHNESS;
+        env = make_env(&f3, cfg, &fx);
+        CHECK(deploy_run(&env) == CLI_EXIT_FRESHNESS,
+              "site freshness failure exits 6");
+        CHECK(trace_index(&f3, TRACE_AWS_INIT) < 0 && f3.plugin_calls == 0,
+              "freshness failure precedes AWS and plugin");
+    }
+    config_free(cfg);
+}
+
+static void test_site_template_validated_with_site_infra_mode(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    deploy_env env;
+    char release_path[PATH_MAX];
+
+    fixture_init(&fx);
+    fixture_install_canonical(&fx); /* instance template at the site path */
+    fixture_write_site_env(&fx);
+    snprintf(release_path, sizeof(release_path), "%s/site.tar.gz", fx.root);
+    write_text(release_path, "site release payload\n");
+    cfg = load_config(&fx);
+    CHECK(cfg != NULL, "site invalid-template config loads");
+    if (cfg == NULL) {
+        return;
+    }
+    f.read_templates = 1;
+    snprintf(f.provenance_commit, sizeof(f.provenance_commit), "%s", TEST_COMMIT);
+    snprintf(f.release_files, sizeof(f.release_files), "%s", release_path);
+    env = make_env(&f, cfg, &fx);
+    CHECK(deploy_run(&env) == CLI_EXIT_USAGE,
+          "instance template fails the site-infra contract");
+    CHECK(trace_index(&f, TRACE_TEMPLATE) >= 0,
+          "site deploy reads the consumer template");
+    CHECK(trace_index(&f, TRACE_AWS_INIT) < 0 && f.plugin_calls == 0,
+          "invalid site template aborts before AWS and plugin");
+    config_free(cfg);
+}
+
+static void test_site_manifest_sha_contract(void) {
+    char template[] = "/tmp/stackctl-sitesha-XXXXXX";
+    char *dir = mkdtemp(template);
+    char path[PATH_MAX];
+    char sha1[65];
+    char sha2[65];
+
+    CHECK(dir != NULL, "site sha fixture dir");
+    if (dir == NULL) {
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/a.bin", dir);
+    write_text(path, "hello\n");
+    CHECK(deploy_site_manifest_sha_for_test(path, sha1, sizeof(sha1)) ==
+              CLI_EXIT_OK,
+          "site manifest sha reads a built file");
+    CHECK(is_sha256_hex(sha1), "site manifest sha is 64 lowercase hex");
+    write_text(path, "different\n");
+    CHECK(deploy_site_manifest_sha_for_test(path, sha2, sizeof(sha2)) ==
+              CLI_EXIT_OK,
+          "site manifest sha recomputes");
+    CHECK(strcmp(sha1, sha2) != 0, "site manifest sha changes with content");
+    CHECK(deploy_site_manifest_sha_for_test("", sha1, sizeof(sha1)) ==
+              CLI_EXIT_FRESHNESS,
+          "empty release path list is a freshness error");
+    snprintf(path, sizeof(path), "%s/missing.bin", dir);
+    CHECK(deploy_site_manifest_sha_for_test(path, sha1, sizeof(sha1)) ==
+              CLI_EXIT_FRESHNESS,
+          "missing release file is a freshness error");
+    snprintf(path, sizeof(path), "%s/a.bin", dir);
+    (void)unlink(path);
+    (void)rmdir(dir);
+}
+
+static void test_prod_plugin_runner_argv_env_streams_and_exit(void) {
+    char template[] = "/tmp/stackctl-plugin-XXXXXX";
+    char *dir = mkdtemp(template);
+    char repo_root[PATH_MAX];
+    char bazel_path[PATH_MAX];
+    char capture_path[PATH_MAX];
+    char out_path[PATH_MAX];
+    char err_path[PATH_MAX];
+    FILE *script;
+    char *captured;
+    int saved_out;
+    int saved_err;
+    int out_fd;
+    int err_fd;
+    int rc;
+    deploy_plugin_invocation inv;
+
+    CHECK(dir != NULL, "plugin runner fixture dir");
+    if (dir == NULL) {
+        return;
+    }
+    snprintf(repo_root, sizeof(repo_root), "%s/repo", dir);
+    snprintf(bazel_path, sizeof(bazel_path), "%s/bazel", dir);
+    snprintf(capture_path, sizeof(capture_path), "%s/capture.txt", dir);
+    snprintf(out_path, sizeof(out_path), "%s/out.txt", dir);
+    snprintf(err_path, sizeof(err_path), "%s/err.txt", dir);
+    CHECK(mkdir(repo_root, 0700) == 0, "plugin repo root created");
+    script = fopen(bazel_path, "w");
+    CHECK(script != NULL, "fake plugin bazel opens");
+    if (script == NULL) {
+        return;
+    }
+    fprintf(script,
+            "#!/bin/sh\n"
+            "{\n"
+            "  echo \"CWD:$PWD\"\n"
+            "  for a in \"$@\"; do echo \"ARG:$a\"; done\n"
+            "  echo \"ENV_TAG:$STACKCTL_TAG\"\n"
+            "  echo \"ENV_COMMIT:$STACKCTL_COMMIT\"\n"
+            "  echo \"ENV_REGION:$STACKCTL_REGION\"\n"
+            "  echo \"ENV_PROJECT:$STACKCTL_PROJECT\"\n"
+            "  echo \"ENV_CONFIG_DIR:$STACKCTL_CONFIG_DIR\"\n"
+            "  echo \"ENV_RELEASE_FILES:$STACKCTL_RELEASE_FILES\"\n"
+            "  echo \"ENV_DIST_ID:$STACKCTL_DISTRIBUTION_ID\"\n"
+            "  echo \"ENV_DIST_DOMAIN:$STACKCTL_DISTRIBUTION_DOMAIN\"\n"
+            "  echo \"ENV_SITE_BUCKET:$STACKCTL_SITE_BUCKET\"\n"
+            "  echo \"ENV_VIDEO_BUCKET:$STACKCTL_VIDEO_BUCKET\"\n"
+            "  if [ \"${STACKCTL_DRY_RUN+set}\" = set ]; then\n"
+            "    echo \"ENV_DRY:$STACKCTL_DRY_RUN\"\n"
+            "  else\n"
+            "    echo \"ENV_DRY_UNSET\"\n"
+            "  fi\n"
+            "} > '%s'\n"
+            "echo PLUGIN-OUT-LINE\n"
+            "echo PLUGIN-ERR-LINE >&2\n"
+            "exit ${PLUGIN_TEST_EXIT:-0}\n",
+            capture_path);
+    fclose(script);
+    CHECK(chmod(bazel_path, 0755) == 0, "fake plugin bazel executable");
+
+    memset(&inv, 0, sizeof(inv));
+    inv.repo_root = repo_root;
+    inv.bazel_command = bazel_path;
+    inv.release_config = "release";
+    inv.plugin_label = "//tools/site_deploy:site_deploy";
+    inv.tag = "v9.9.9";
+    inv.commit = TEST_COMMIT;
+    inv.region = "us-west-2";
+    inv.project = "demo";
+    inv.config_dir = "/tmp/cfg dir";
+    inv.release_files = "/tmp/one.tar.gz\n/tmp/two.txt";
+    inv.distribution_id = "EDIST";
+    inv.distribution_domain = "d.cloudfront.net";
+    inv.site_bucket = "demo.example";
+    inv.video_bucket = "demo.example-video";
+    inv.dry_run = 0;
+
+    /* Inherited STACKCTL_DRY_RUN must be cleared on a real deploy. */
+    CHECK(setenv("STACKCTL_DRY_RUN", "stale", 1) == 0,
+          "seed stale dry-run env");
+    out_fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    err_fd = open(err_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    CHECK(out_fd >= 0 && err_fd >= 0, "stream capture files open");
+    fflush(stdout);
+    fflush(stderr);
+    saved_out = dup(STDOUT_FILENO);
+    saved_err = dup(STDERR_FILENO);
+    (void)dup2(out_fd, STDOUT_FILENO);
+    (void)dup2(err_fd, STDERR_FILENO);
+    rc = deploy_prod_plugin_for_test(&inv);
+    fflush(stdout);
+    fflush(stderr);
+    (void)dup2(saved_out, STDOUT_FILENO);
+    (void)dup2(saved_err, STDERR_FILENO);
+    close(saved_out);
+    close(saved_err);
+    close(out_fd);
+    close(err_fd);
+    (void)unsetenv("STACKCTL_DRY_RUN");
+    CHECK(rc == CLI_EXIT_OK, "production plugin runner succeeds");
+    captured = read_text_file(capture_path);
+    CHECK(captured != NULL, "plugin argv/env capture reads");
+    if (captured != NULL) {
+        char expected[PATH_MAX + 32];
+
+        snprintf(expected, sizeof(expected), "CWD:%s\n", repo_root);
+        CHECK(strstr(captured, expected) != NULL,
+              "plugin runs with cwd = repo root");
+        CHECK(strstr(captured, "ARG:run\n") != NULL,
+              "plugin argv starts with bazel run");
+        CHECK(strstr(captured, "ARG:--config=release\n") != NULL,
+              "plugin argv carries --config=<release config>");
+        CHECK(strstr(captured, "ARG://tools/site_deploy:site_deploy\n") != NULL,
+              "plugin argv carries the DEPLOY_PLUGIN label");
+        CHECK(strstr(captured, "ARG:--\n") != NULL &&
+                  strstr(captured, "ARG:deploy\n") != NULL,
+              "plugin argv ends with -- deploy");
+        CHECK(strstr(captured, "ENV_TAG:v9.9.9\n") != NULL,
+              "STACKCTL_TAG in env");
+        CHECK(strstr(captured, "ENV_COMMIT:" TEST_COMMIT "\n") != NULL,
+              "STACKCTL_COMMIT in env");
+        CHECK(strstr(captured, "ENV_REGION:us-west-2\n") != NULL,
+              "STACKCTL_REGION in env");
+        CHECK(strstr(captured, "ENV_PROJECT:demo\n") != NULL,
+              "STACKCTL_PROJECT in env");
+        CHECK(strstr(captured, "ENV_CONFIG_DIR:/tmp/cfg dir\n") != NULL,
+              "STACKCTL_CONFIG_DIR in env");
+        CHECK(strstr(captured, "ENV_RELEASE_FILES:/tmp/one.tar.gz\n") != NULL &&
+                  strstr(captured, "/tmp/two.txt\n") != NULL,
+              "STACKCTL_RELEASE_FILES carries all built paths");
+        CHECK(strstr(captured, "ENV_DIST_ID:EDIST\n") != NULL,
+              "STACKCTL_DISTRIBUTION_ID in env");
+        CHECK(strstr(captured, "ENV_DIST_DOMAIN:d.cloudfront.net\n") != NULL,
+              "STACKCTL_DISTRIBUTION_DOMAIN in env");
+        CHECK(strstr(captured, "ENV_SITE_BUCKET:demo.example\n") != NULL,
+              "STACKCTL_SITE_BUCKET in env");
+        CHECK(strstr(captured, "ENV_VIDEO_BUCKET:demo.example-video\n") !=
+                  NULL,
+              "STACKCTL_VIDEO_BUCKET in env");
+        CHECK(strstr(captured, "ENV_DRY_UNSET\n") != NULL,
+              "non-dry-run clears STACKCTL_DRY_RUN");
+        free(captured);
+    }
+    captured = read_text_file(out_path);
+    CHECK(captured != NULL && strstr(captured, "PLUGIN-OUT-LINE") != NULL,
+          "plugin stdout is streamed to the operator");
+    free(captured);
+    captured = read_text_file(err_path);
+    CHECK(captured != NULL && strstr(captured, "PLUGIN-ERR-LINE") != NULL,
+          "plugin stderr is streamed to the operator");
+    free(captured);
+
+    /* Dry-run passes STACKCTL_DRY_RUN=1 and a custom release config. */
+    (void)unlink(capture_path);
+    inv.dry_run = 1;
+    inv.release_config = "release,ci";
+    CHECK(deploy_prod_plugin_for_test(&inv) == CLI_EXIT_OK,
+          "dry-run plugin invocation succeeds");
+    captured = read_text_file(capture_path);
+    CHECK(captured != NULL && strstr(captured, "ARG:--config=release,ci\n") !=
+                                  NULL,
+          "custom release config passed as one flag");
+    if (captured != NULL) {
+        CHECK(strstr(captured, "ENV_DRY:1\n") != NULL,
+              "dry-run sets STACKCTL_DRY_RUN=1");
+        free(captured);
+    }
+
+    /* Non-zero plugin exit propagates as a failed deploy with a diagnostic. */
+    (void)unlink(capture_path);
+    inv.dry_run = 0;
+    CHECK(setenv("PLUGIN_TEST_EXIT", "23", 1) == 0,
+          "seed plugin exit status");
+    out_fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    err_fd = open(err_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    saved_out = dup(STDOUT_FILENO);
+    saved_err = dup(STDERR_FILENO);
+    (void)dup2(out_fd, STDOUT_FILENO);
+    (void)dup2(err_fd, STDERR_FILENO);
+    rc = deploy_prod_plugin_for_test(&inv);
+    fflush(stdout);
+    fflush(stderr);
+    (void)dup2(saved_out, STDOUT_FILENO);
+    (void)dup2(saved_err, STDERR_FILENO);
+    close(saved_out);
+    close(saved_err);
+    close(out_fd);
+    close(err_fd);
+    (void)unsetenv("PLUGIN_TEST_EXIT");
+    CHECK(rc == CLI_EXIT_AWS, "non-zero plugin exit fails the deploy");
+    captured = read_text_file(err_path);
+    CHECK(captured != NULL && strstr(captured, "23") != NULL,
+          "plugin failure diagnostic names the exit status");
+    free(captured);
+
+    (void)unlink(capture_path);
+    (void)unlink(out_path);
+    (void)unlink(err_path);
+    (void)unlink(bazel_path);
+    (void)rmdir(repo_root);
+    (void)rmdir(dir);
+}
+
 int main(void) {
     test_prod_aws_init_installs_abort_hook();
     test_prod_freshness_builds_valid_bazel_commands();
@@ -3784,6 +4527,14 @@ int main(void) {
     test_local_preflight_fails_before_provenance();
     test_first_deploy_publish_preflight_before_create();
     test_existing_deploy_rejects_empty_artifact_set();
+    test_site_first_deploy_hook_and_record();
+    test_site_update_preserves_prior_then_records();
+    test_site_plugin_failure_fails_without_record();
+    test_site_dry_run_invokes_plugin_without_writes();
+    test_site_gates_block_before_mutation_and_plugin();
+    test_site_template_validated_with_site_infra_mode();
+    test_site_manifest_sha_contract();
+    test_prod_plugin_runner_argv_env_streams_and_exit();
 
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

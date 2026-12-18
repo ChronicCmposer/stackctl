@@ -40,6 +40,7 @@ cc_test(
     ],
     data = [
         "//deploy:stackctl-operator.yaml",
+        "//deploy:stackctl-site-operator.yaml",
     ],
     features = ["-supports_dynamic_linker"],
     linkopts = ["-static"],

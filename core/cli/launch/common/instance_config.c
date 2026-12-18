@@ -57,6 +57,14 @@ int instance_config_from_ctx(const cli_ctx *ctx, instance_config *out) {
     memset(out, 0, sizeof *out);
     copy_field(out->project, sizeof out->project, config_project(cfg));
     copy_field(out->region, sizeof out->region, config_region(cfg));
+    copy_field(out->project_kind, sizeof out->project_kind,
+               config_get(cfg, "PROJECT_KIND"));
+    copy_field(out->domain_names, sizeof out->domain_names,
+               config_get(cfg, "DOMAIN_NAMES"));
+    copy_field(out->certificate_arn, sizeof out->certificate_arn,
+               config_get(cfg, "CERTIFICATE_ARN"));
+    copy_field(out->deploy_plugin, sizeof out->deploy_plugin,
+               config_get(cfg, "DEPLOY_PLUGIN"));
     copy_field(out->arch, sizeof out->arch, config_get(cfg, "ARCH"));
     out->spot_default = parse_bool(config_get(cfg, "SPOT_DEFAULT"));
     copy_field(out->ami_policy, sizeof out->ami_policy,

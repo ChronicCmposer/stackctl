@@ -602,13 +602,14 @@ static int node_references(const node *n, const char *name) {
 
 typedef struct {
     const char *path;
+    const char *mode;
     int violations;
 } checker;
 
 static void violation(checker *c, const char *format, ...) {
     va_list args;
     va_start(args, format);
-    fprintf(stderr, "%s: ", c->path);
+    fprintf(stderr, "%s: [%s] ", c->path, c->mode != NULL ? c->mode : "unknown");
     vfprintf(stderr, format, args);
     fprintf(stderr, "\n");
     va_end(args);
@@ -3428,9 +3429,453 @@ static void check_infra(checker *c, const node *root) {
     }
 }
 
+/* ------------------------------------------------------------ site modes */
+
+static const char *const SITE_OPERATOR_PARAMS[] = {
+    "ProjectName",
+    "SiteBucketName",
+    "VideoBucketName",
+};
+
+static const char *const SITE_OPERATOR_OUTPUTS[] = {
+    "OperatorUserName",
+};
+
+static const char *const SITE_OPERATOR_S3_ACTIONS[] = {
+    "s3:ListBucket",
+    "s3:GetObject",
+    "s3:PutObject",
+    "s3:DeleteObject",
+};
+
+static const char *const SITE_OPERATOR_ACTIONS[] = {
+    "cloudfront:CreateInvalidation",
+    "cloudfront:GetInvalidation",
+    "cloudfront:GetDistribution",
+    "cloudformation:GetTemplateSummary",
+    "cloudformation:CreateChangeSet",
+    "cloudformation:DescribeChangeSet",
+    "cloudformation:ExecuteChangeSet",
+    "cloudformation:DeleteChangeSet",
+    "cloudformation:DeleteStack",
+};
+
+static const char *const SITE_INFRA_PARAMS[] = {
+    "ProjectName",
+    "CertificateArn",
+    "DomainNames",
+    "ReleaseTag",
+    "ReleaseManifestSha256",
+};
+
+static const char *const SITE_INFRA_OUTPUTS[] = {
+    "DistributionId",
+    "DistributionDomainName",
+    "SiteBucketName",
+    "VideoBucketName",
+};
+
+static int resource_type_starts_with(const node *resource, const char *prefix) {
+    const node *type = map_get(resource, "Type");
+    if (type == NULL || type->kind != NODE_SCALAR || type->text == NULL) {
+        return 0;
+    }
+    char text[128];
+    raw_unquote(type->text, text, sizeof(text));
+    return strncmp(text, prefix, strlen(prefix)) == 0;
+}
+
+static const node *find_resource_of_type(const node *resources, const char *type) {
+    if (resources == NULL || resources->kind != NODE_MAP) {
+        return NULL;
+    }
+    for (size_t i = 0; i < resources->npairs; i++) {
+        if (resource_is_type(resources->pairs[i].value, type)) {
+            return resources->pairs[i].value;
+        }
+    }
+    return NULL;
+}
+
+static void check_no_ec2_in_site_template(checker *c, const node *root,
+                                          const char *mode_label) {
+    const node *resources = template_resources(root);
+    if (resources == NULL || resources->kind != NODE_MAP) {
+        return;
+    }
+    for (size_t i = 0; i < resources->npairs; i++) {
+        if (resource_type_starts_with(resources->pairs[i].value, "AWS::EC2::")) {
+            violation(c, "%s template must not contain EC2 resource %s",
+                      mode_label, resources->pairs[i].key);
+        }
+    }
+}
+
+#define SITE_MAX_POLICIES 8
+
+typedef struct {
+    const node *items[SITE_MAX_POLICIES];
+    size_t count;
+    size_t overflowed;
+} site_policy_docs;
+
+static void site_policy_docs_add(site_policy_docs *set, const node *document) {
+    for (size_t i = 0; i < set->count; i++) {
+        if (set->items[i] == document) {
+            return;
+        }
+    }
+    if (set->count < SITE_MAX_POLICIES) {
+        set->items[set->count++] = document;
+    } else {
+        set->overflowed++;
+    }
+}
+
+/* Collects the operator user's attached policies and inline policy documents,
+ * so the grant checks reason about the same union the IAM evaluation does. */
+static site_policy_docs collect_site_operator_policies(checker *c, const node *root,
+                                                       const char *user_id) {
+    site_policy_docs set = {0};
+    const node *resources = template_resources(root);
+    const node *user = map_get(resources, user_id);
+    const node *arns = map_get(map_get(user, "Properties"), "ManagedPolicyArns");
+    for (size_t i = 0; i < resources->npairs; i++) {
+        const char *logical_id = resources->pairs[i].key;
+        const node *candidate = resources->pairs[i].value;
+        if (!is_operator_attach_policy(candidate)) {
+            continue;
+        }
+        if (resource_is_type(candidate, "AWS::IAM::ManagedPolicy") &&
+            arns != NULL && node_references(arns, logical_id)) {
+            site_policy_docs_add(&set, candidate);
+            continue;
+        }
+        if (policy_attachment(candidate, user_id) != NULL) {
+            site_policy_docs_add(&set, candidate);
+        }
+    }
+
+    const node *policies = map_get(map_get(user, "Properties"), "Policies");
+    if (policies != NULL) {
+        if (policies->kind != NODE_SEQ) {
+            violation(c, "site operator inline Policies must be a literal list "
+                         "of PolicyDocument entries");
+        } else {
+            for (size_t i = 0; i < policies->nitems; i++) {
+                const node *document = map_get(policies->items[i], "PolicyDocument");
+                if (document == NULL) {
+                    violation(c, "site operator inline policy entry uses an "
+                                 "unsupported intrinsic shape");
+                    continue;
+                }
+                site_policy_docs_add(&set, document);
+            }
+        }
+    }
+    return set;
+}
+
+static int statement_allows(const node *statement) {
+    return node_scalar_equals(map_get(statement, "Effect"), "Allow");
+}
+
+static const node *find_statement_on_bucket(const node *n, const char *action,
+                                            const char *bucket_param) {
+    if (n == NULL) {
+        return NULL;
+    }
+    if (n->kind == NODE_MAP) {
+        const node *actions = map_get(n, "Action");
+        const node *resource = map_get(n, "Resource");
+        if (statement_allows(n) && actions != NULL &&
+            action_list_contains(actions, action) && resource != NULL &&
+            node_references(resource, bucket_param)) {
+            return n;
+        }
+        for (size_t i = 0; i < n->npairs; i++) {
+            const node *found = find_statement_on_bucket(n->pairs[i].value, action,
+                                                         bucket_param);
+            if (found != NULL) {
+                return found;
+            }
+        }
+    } else if (n->kind == NODE_SEQ) {
+        for (size_t i = 0; i < n->nitems; i++) {
+            const node *found = find_statement_on_bucket(n->items[i], action,
+                                                         bucket_param);
+            if (found != NULL) {
+                return found;
+            }
+        }
+    }
+    return NULL;
+}
+
+static const node *find_allowed_statement(const node *n, const char *action) {
+    if (n == NULL) {
+        return NULL;
+    }
+    if (n->kind == NODE_MAP) {
+        const node *actions = map_get(n, "Action");
+        if (statement_allows(n) && actions != NULL &&
+            action_list_contains(actions, action)) {
+            return n;
+        }
+        for (size_t i = 0; i < n->npairs; i++) {
+            const node *found = find_allowed_statement(n->pairs[i].value, action);
+            if (found != NULL) {
+                return found;
+            }
+        }
+    } else if (n->kind == NODE_SEQ) {
+        for (size_t i = 0; i < n->nitems; i++) {
+            const node *found = find_allowed_statement(n->items[i], action);
+            if (found != NULL) {
+                return found;
+            }
+        }
+    }
+    return NULL;
+}
+
+static int site_docs_have_action(const site_policy_docs *set, const char *action) {
+    for (size_t i = 0; i < set->count; i++) {
+        if (find_allowed_statement(set->items[i], action) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int site_docs_have_action_on_bucket(const site_policy_docs *set,
+                                           const char *action,
+                                           const char *bucket_param) {
+    for (size_t i = 0; i < set->count; i++) {
+        if (find_statement_on_bucket(set->items[i], action, bucket_param) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *find_site_operator_user_name(const node *root) {
+    const node *resources = template_resources(root);
+    if (resources == NULL || resources->kind != NODE_MAP) {
+        return NULL;
+    }
+    for (size_t i = 0; i < resources->npairs; i++) {
+        const node *user = resources->pairs[i].value;
+        if (!resource_is_type(user, "AWS::IAM::User")) {
+            continue;
+        }
+        if (map_get(user, "Condition") != NULL) {
+            continue;
+        }
+        if (!name_is_project_driven(map_get(map_get(user, "Properties"), "UserName"))) {
+            continue;
+        }
+        return resources->pairs[i].key;
+    }
+    return NULL;
+}
+
+static void check_site_operator(checker *c, const node *root) {
+    check_required_params(c, root, SITE_OPERATOR_PARAMS,
+                          sizeof(SITE_OPERATOR_PARAMS) / sizeof(SITE_OPERATOR_PARAMS[0]));
+    check_required_outputs(c, root, SITE_OPERATOR_OUTPUTS,
+                           sizeof(SITE_OPERATOR_OUTPUTS) / sizeof(SITE_OPERATOR_OUTPUTS[0]));
+    check_no_exports(c, root);
+    check_stack_name_contract(c, root);
+
+    const node *resources = template_resources(root);
+    check_iam_node(c, resources);
+    check_no_ec2_in_site_template(c, root, "site operator");
+
+    const char *user_id = find_site_operator_user_name(root);
+    if (user_id == NULL) {
+        violation(c, "site operator stack must create an unconditional "
+                     "ProjectName-named IAM user");
+        return;
+    }
+    site_policy_docs docs = collect_site_operator_policies(c, root, user_id);
+    if (docs.overflowed > 0) {
+        violation(c, "site operator policy union exceeds the supported maximum "
+                     "of %d attached policies (%zu not inspected)",
+                  SITE_MAX_POLICIES, docs.overflowed);
+    }
+    if (docs.count == 0) {
+        violation(c, "site operator user %s has no attached policy", user_id);
+        return;
+    }
+
+    static const char *const bucket_params[] = {"SiteBucketName", "VideoBucketName"};
+    for (size_t i = 0; i < sizeof(bucket_params) / sizeof(bucket_params[0]); i++) {
+        for (size_t j = 0; j < sizeof(SITE_OPERATOR_S3_ACTIONS) /
+                                   sizeof(SITE_OPERATOR_S3_ACTIONS[0]); j++) {
+            const char *action = SITE_OPERATOR_S3_ACTIONS[j];
+            if (!site_docs_have_action_on_bucket(&docs, action, bucket_params[i])) {
+                violation(c, "site operator policy must grant %s on bucket "
+                             "parameter %s", action, bucket_params[i]);
+            }
+        }
+    }
+    for (size_t i = 0; i < sizeof(SITE_OPERATOR_ACTIONS) /
+                               sizeof(SITE_OPERATOR_ACTIONS[0]); i++) {
+        if (!site_docs_have_action(&docs, SITE_OPERATOR_ACTIONS[i])) {
+            violation(c, "site operator policy is missing required action %s",
+                      SITE_OPERATOR_ACTIONS[i]);
+        }
+    }
+}
+
+static int error_response_maps_to_index(const node *errors, const char *code) {
+    for (size_t i = 0; i < scalar_count(errors); i++) {
+        const node *entry = scalar_at(errors, i);
+        if (entry == NULL || entry->kind != NODE_MAP) {
+            continue;
+        }
+        if (node_scalar_equals(map_get(entry, "ErrorCode"), code) &&
+            node_scalar_equals(map_get(entry, "ResponseCode"), "200") &&
+            node_scalar_equals(map_get(entry, "ResponsePagePath"), "/index.html")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void check_site_distribution(checker *c, const node *distribution) {
+    const node *config = map_get(map_get(distribution, "Properties"),
+                                 "DistributionConfig");
+    if (config == NULL) {
+        violation(c, "site infra CloudFront distribution is missing DistributionConfig");
+        return;
+    }
+    if (!node_references(map_get(config, "Aliases"), "DomainNames")) {
+        violation(c, "site infra CloudFront distribution Aliases must reference DomainNames");
+    }
+    if (!node_scalar_equals(map_get(config, "DefaultRootObject"), "index.html")) {
+        violation(c, "site infra CloudFront distribution DefaultRootObject must be index.html");
+    }
+    if (!node_scalar_equals(map_get(config, "HttpVersion"), "http2and3")) {
+        violation(c, "site infra CloudFront distribution HttpVersion must be http2and3");
+    }
+    if (!node_scalar_equals(map_get(config, "PriceClass"), "PriceClass_100")) {
+        violation(c, "site infra CloudFront distribution PriceClass must be PriceClass_100");
+    }
+
+    const node *certificate = map_get(config, "ViewerCertificate");
+    if (!node_references(map_get(certificate, "AcmCertificateArn"), "CertificateArn")) {
+        violation(c, "site infra CloudFront distribution ViewerCertificate.AcmCertificateArn "
+                     "must reference CertificateArn");
+    }
+    if (!node_scalar_equals(map_get(certificate, "MinimumProtocolVersion"),
+                            "TLSv1.2_2021")) {
+        violation(c, "site infra CloudFront distribution "
+                     "ViewerCertificate.MinimumProtocolVersion must be TLSv1.2_2021");
+    }
+
+    const node *behavior = map_get(config, "DefaultCacheBehavior");
+    if (!node_scalar_equals(map_get(behavior, "ViewerProtocolPolicy"),
+                            "redirect-to-https")) {
+        violation(c, "site infra CloudFront distribution DefaultCacheBehavior."
+                     "ViewerProtocolPolicy must be redirect-to-https");
+    }
+    if (!node_scalar_equals(map_get(behavior, "Compress"), "true")) {
+        violation(c, "site infra CloudFront distribution DefaultCacheBehavior.Compress "
+                     "must be true");
+    }
+    if (!node_scalar_equals(map_get(behavior, "CachePolicyId"),
+                            "658327ea-f89d-4fab-a63d-7e88639e58f6")) {
+        violation(c, "site infra CloudFront distribution DefaultCacheBehavior.CachePolicyId "
+                     "must be 658327ea-f89d-4fab-a63d-7e88639e58f6");
+    }
+
+    const node *errors = map_get(config, "CustomErrorResponses");
+    static const char *const error_codes[] = {"403", "404"};
+    for (size_t i = 0; i < sizeof(error_codes) / sizeof(error_codes[0]); i++) {
+        if (!error_response_maps_to_index(errors, error_codes[i])) {
+            violation(c, "site infra CloudFront distribution CustomErrorResponses must map "
+                         "%s errors to 200 /index.html", error_codes[i]);
+        }
+    }
+}
+
+static void check_site_infra(checker *c, const node *root) {
+    check_required_params(c, root, SITE_INFRA_PARAMS,
+                          sizeof(SITE_INFRA_PARAMS) / sizeof(SITE_INFRA_PARAMS[0]));
+    check_required_outputs(c, root, SITE_INFRA_OUTPUTS,
+                           sizeof(SITE_INFRA_OUTPUTS) / sizeof(SITE_INFRA_OUTPUTS[0]));
+    check_no_exports(c, root);
+    check_stack_name_contract(c, root);
+
+    const node *resources = template_resources(root);
+    check_iam_node(c, resources);
+    check_no_ec2_in_site_template(c, root, "site infra");
+
+    size_t bucket_count = 0;
+    int have_source_arn_policy = 0;
+    if (resources != NULL && resources->kind == NODE_MAP) {
+        for (size_t i = 0; i < resources->npairs; i++) {
+            const char *name = resources->pairs[i].key;
+            const node *resource = resources->pairs[i].value;
+            if (resource_is_type(resource, "AWS::S3::Bucket")) {
+                bucket_count++;
+                check_bucket(c, resource, name);
+            } else if (resource_is_type(resource, "AWS::S3::BucketPolicy")) {
+                const node *document = map_get(map_get(resource, "Properties"),
+                                               "PolicyDocument");
+                if (document != NULL && node_contains(document, "AWS:SourceArn")) {
+                    have_source_arn_policy = 1;
+                }
+            }
+        }
+    }
+    if (bucket_count != 2) {
+        violation(c, "site infra template must create exactly two private S3 buckets "
+                     "(found %zu)", bucket_count);
+    }
+    if (find_resource_of_type(resources, "AWS::CloudFront::OriginAccessControl") == NULL) {
+        violation(c, "site infra template must create an Origin Access Control resource");
+    }
+    if (!have_source_arn_policy) {
+        violation(c, "site infra template needs a bucket policy whose Condition uses "
+                     "AWS:SourceArn");
+    }
+
+    const node *distribution = find_resource_of_type(resources,
+                                                     "AWS::CloudFront::Distribution");
+    if (distribution == NULL) {
+        violation(c, "site infra template must create a CloudFront distribution");
+        return;
+    }
+    check_site_distribution(c, distribution);
+}
+
 /* ------------------------------------------------------------- entrypoint */
 
+static const char *mode_name(tc_mode mode) {
+    switch (mode) {
+        case TC_MODE_OPERATOR:
+            return "operator";
+        case TC_MODE_INFRA:
+            return "infra";
+        case TC_MODE_SITE_OPERATOR:
+            return "site-operator";
+        case TC_MODE_SITE_INFRA:
+            return "site-infra";
+        default:
+            return NULL;
+    }
+}
+
 static int run_check(const char *path, const char *text, size_t length, tc_mode mode) {
+    const char *label = mode_name(mode);
+    if (label == NULL) {
+        fprintf(stderr, "%s: unknown template check mode %d\n", path, (int)mode);
+        return 2;
+    }
+
     arena storage = {0};
     parser p;
     memset(&p, 0, sizeof(p));
@@ -3448,12 +3893,24 @@ static int run_check(const char *path, const char *text, size_t length, tc_mode 
         } else {
             checker c;
             c.path = path;
+            c.mode = label;
             c.violations = 0;
             check_sections(&c, root);
-            if (mode == TC_MODE_OPERATOR) {
-                check_operator(&c, root);
-            } else {
-                check_infra(&c, root);
+            switch (mode) {
+                case TC_MODE_OPERATOR:
+                    check_operator(&c, root);
+                    break;
+                case TC_MODE_INFRA:
+                    check_infra(&c, root);
+                    break;
+                case TC_MODE_SITE_OPERATOR:
+                    check_site_operator(&c, root);
+                    break;
+                case TC_MODE_SITE_INFRA:
+                    check_site_infra(&c, root);
+                    break;
+                default:
+                    break;
             }
             status = c.violations > 0 ? 1 : 0;
         }

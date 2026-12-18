@@ -75,7 +75,9 @@ static const char *const known_keys[] = {
     "RELEASE_TARGETS",    "BAZEL_COMMAND",     "BAZEL_RELEASE_CONFIG",
     "ENABLE_CI_USER",
     "TEMPLATE_OVERRIDE",  "IMAGE_BUILDER_PARENT_IMAGE",
-    "PERMISSIONS_BOUNDARY_ARN", "LOG_SOURCE_SPEC", NULL,
+    "PERMISSIONS_BOUNDARY_ARN", "LOG_SOURCE_SPEC",
+    "PROJECT_KIND",       "DOMAIN_NAMES",       "CERTIFICATE_ARN",
+    "DEPLOY_PLUGIN",      NULL,
 };
 
 static int key_is_known(const char *key) {
@@ -88,6 +90,9 @@ static int key_is_known(const char *key) {
 }
 
 static const char *default_for(const char *key) {
+    if (strcmp(key, "PROJECT_KIND") == 0) {
+        return "instance";
+    }
     if (strcmp(key, "ROOT_VOLUME_TYPE") == 0) {
         return "gp3";
     }
@@ -803,59 +808,15 @@ static int validate_cross_keys(const config_envfile *env, const char *arch) {
     return 0;
 }
 
-static int validate_config(const config_envfile *env, int region_explicit,
-                           const char *region_flag, const char *config_dir,
-                           struct validated *out) {
-    static const char *const required_nonempty[] = {
-        "PROJECT",          "ARCH",        "SPOT_DEFAULT",
-        "AMI_POLICY",       "INSTANCE_TYPES_AMD64", "ROOT_VOLUME_SIZE",
-        "KEY_NAME",         "SSH_IDENTITY", "BUCKET_MODULES",
-        "ENABLE_IMAGE_BUILDER", "RELEASE_TARGETS", "ENABLE_CI_USER", NULL,
-    };
-    static const char *const required_present[] = {
-        "OPERATOR_CIDR", "INGRESS_TCP", "INGRESS_UDP", NULL,
-    };
-    const char *project;
-    const char *arch;
-    const char *policy;
-    long number;
+static int validate_project_and_region(const config_envfile *env,
+                                       int region_explicit,
+                                       const char *region_flag,
+                                       const char *config_dir,
+                                       struct validated *out,
+                                       const char **project_out) {
+    const char *project = config_envfile_get(env, "PROJECT");
     size_t limit;
     int rc;
-
-    /* v0.2.0: RELEASE_PREFIXES is removed. A present key fails fast with the
-     * migration instruction rather than the generic unknown-key error. */
-    for (size_t i = 0; i < config_envfile_count(env); i++) {
-        if (strcmp(config_envfile_key_at(env, i), "RELEASE_PREFIXES") == 0) {
-            return cfg_error(
-                EINVAL,
-                "RELEASE_PREFIXES was removed in v0.2.0; set "
-                "ENABLE_CI_USER=true if it was non-empty, false if it was "
-                "empty");
-        }
-    }
-
-    /* Unknown keys are errors, never warnings. */
-    for (size_t i = 0; i < config_envfile_count(env); i++) {
-        const char *key = config_envfile_key_at(env, i);
-        if (!key_is_known(key)) {
-            return cfg_error(EINVAL, "unknown configuration key %s", key);
-        }
-    }
-
-    for (const char *const *key = required_nonempty; *key != NULL; key++) {
-        if ((rc = require_key(env, *key, 0)) != 0) {
-            return rc;
-        }
-    }
-    for (const char *const *key = required_present; *key != NULL; key++) {
-        if ((rc = require_key(env, *key, 1)) != 0) {
-            return rc;
-        }
-    }
-
-    project = config_envfile_get(env, "PROJECT");
-    arch = config_envfile_get(env, "ARCH");
-    policy = config_envfile_get(env, "AMI_POLICY");
 
     /* PROJECT: ^[a-z][a-z0-9]+$ — no hyphens, uppercase, or leading digit. */
     if (!project_is_valid(project)) {
@@ -878,6 +839,176 @@ static int validate_config(const config_envfile *env, int region_explicit,
             "PROJECT \"%s\" length %zu exceeds limit %zu for REGION=%s: "
             "<project>-artifacts-<acct>-<region> must be <= %d characters",
             project, strlen(project), limit, out->region, S3_BUCKET_NAME_MAX);
+    }
+    *project_out = project;
+    return 0;
+}
+
+/* Keys that only make sense for an EC2 instance project and are refused when
+ * PROJECT_KIND=site. Site projects have no EC2 host, AMIs, SSH, or DDNS. */
+static const char *const site_refused_keys[] = {
+    "ARCH",
+    "AMI_POLICY",
+    "AMI_ID_AMD64",
+    "AMI_ID_ARM64",
+    "AMI_SSM_AMD64",
+    "AMI_SSM_ARM64",
+    "INSTANCE_TYPES_AMD64",
+    "INSTANCE_TYPES_ARM64",
+    "ROOT_VOLUME_SIZE",
+    "ROOT_VOLUME_TYPE",
+    "KEY_NAME",
+    "SSH_IDENTITY",
+    "SSH_USER",
+    "SSH_PORT",
+    "OPERATOR_CIDR",
+    "INGRESS_TCP",
+    "INGRESS_UDP",
+    "DDNS_HOST",
+    "DDNS_DOMAIN",
+    "DDNS_ONBOX",
+    "SPOT_DEFAULT",
+    "ENABLE_SPOT_ALERTS",
+    "SPOT_ALERT_EMAIL",
+    "ENABLE_IMAGE_BUILDER",
+    "IMAGE_BUILDER_PARENT_IMAGE",
+    "ENABLE_CI_USER",
+    "BUCKET_MODULES",
+    "SETUP_ENTRYPOINT",
+    "SERVICE_UNIT",
+    "LOG_SOURCE_SPEC",
+    "PERMISSIONS_BOUNDARY_ARN",
+    "IP_ECHO_URL",
+    NULL,
+};
+
+static int validate_site_config(const config_envfile *env, int region_explicit,
+                                const char *region_flag,
+                                const char *config_dir,
+                                struct validated *out) {
+    static const char *const required_nonempty[] = {
+        "PROJECT",   "DOMAIN_NAMES",  "CERTIFICATE_ARN",
+        "RELEASE_TARGETS", "DEPLOY_PLUGIN", NULL,
+    };
+    const char *project = NULL;
+    int rc;
+
+    for (const char *const *key = required_nonempty; *key != NULL; key++) {
+        if ((rc = require_key(env, *key, 0)) != 0) {
+            return rc;
+        }
+    }
+
+    for (const char *const *key = site_refused_keys; *key != NULL; key++) {
+        if (config_envfile_get(env, *key) != NULL) {
+            return cfg_error(EINVAL, "%s is not valid when PROJECT_KIND=site",
+                             *key);
+        }
+    }
+
+    if ((rc = validate_project_and_region(env, region_explicit, region_flag,
+                                          config_dir, out, &project)) != 0) {
+        return rc;
+    }
+
+    if (!csv_each(config_envfile_get(env, "DOMAIN_NAMES"), field_is_nonempty,
+                  NULL)) {
+        return cfg_error(EINVAL,
+                         "DOMAIN_NAMES must be a non-empty comma list");
+    }
+    if (!csv_each(config_envfile_get(env, "RELEASE_TARGETS"),
+                  field_is_nonempty, NULL)) {
+        return cfg_error(EINVAL,
+                         "RELEASE_TARGETS must be a non-empty comma list");
+    }
+    if (config_envfile_get(env, "BAZEL_RELEASE_CONFIG") != NULL &&
+        !config_bazel_release_config_is_valid(
+            config_envfile_get(env, "BAZEL_RELEASE_CONFIG"))) {
+        return cfg_error(
+            EINVAL,
+            "BAZEL_RELEASE_CONFIG must be a non-empty comma list of Bazel "
+            "config names matching [A-Za-z0-9._-]+ (at most 256 "
+            "characters; default release)");
+    }
+
+    out->project = project;
+    out->arch = NULL;
+    out->arch_list[0] = NULL;
+    return 0;
+}
+
+static int validate_config(const config_envfile *env, int region_explicit,
+                           const char *region_flag, const char *config_dir,
+                           struct validated *out) {
+    static const char *const required_nonempty[] = {
+        "PROJECT",          "ARCH",        "SPOT_DEFAULT",
+        "AMI_POLICY",       "INSTANCE_TYPES_AMD64", "ROOT_VOLUME_SIZE",
+        "KEY_NAME",         "SSH_IDENTITY", "BUCKET_MODULES",
+        "ENABLE_IMAGE_BUILDER", "RELEASE_TARGETS", "ENABLE_CI_USER", NULL,
+    };
+    static const char *const required_present[] = {
+        "OPERATOR_CIDR", "INGRESS_TCP", "INGRESS_UDP", NULL,
+    };
+    const char *project;
+    const char *arch;
+    const char *policy;
+    long number;
+    int rc;
+
+    /* v0.2.0: RELEASE_PREFIXES is removed. A present key fails fast with the
+     * migration instruction rather than the generic unknown-key error. */
+    for (size_t i = 0; i < config_envfile_count(env); i++) {
+        if (strcmp(config_envfile_key_at(env, i), "RELEASE_PREFIXES") == 0) {
+            return cfg_error(
+                EINVAL,
+                "RELEASE_PREFIXES was removed in v0.2.0; set "
+                "ENABLE_CI_USER=true if it was non-empty, false if it was "
+                "empty");
+        }
+    }
+
+    /* Unknown keys are errors, never warnings. */
+    for (size_t i = 0; i < config_envfile_count(env); i++) {
+        const char *key = config_envfile_key_at(env, i);
+        if (!key_is_known(key)) {
+            return cfg_error(EINVAL, "unknown configuration key %s", key);
+        }
+    }
+
+    {
+        const char *kind = config_envfile_get(env, "PROJECT_KIND");
+
+        if (kind == NULL) {
+            kind = default_for("PROJECT_KIND");
+        }
+        if (strcmp(kind, "instance") != 0 && strcmp(kind, "site") != 0) {
+            return cfg_error(EINVAL,
+                             "PROJECT_KIND \"%s\" must be instance or site",
+                             kind);
+        }
+        if (strcmp(kind, "site") == 0) {
+            return validate_site_config(env, region_explicit, region_flag,
+                                        config_dir, out);
+        }
+    }
+
+    for (const char *const *key = required_nonempty; *key != NULL; key++) {
+        if ((rc = require_key(env, *key, 0)) != 0) {
+            return rc;
+        }
+    }
+    for (const char *const *key = required_present; *key != NULL; key++) {
+        if ((rc = require_key(env, *key, 1)) != 0) {
+            return rc;
+        }
+    }
+
+    arch = config_envfile_get(env, "ARCH");
+    policy = config_envfile_get(env, "AMI_POLICY");
+
+    if ((rc = validate_project_and_region(env, region_explicit, region_flag,
+                                          config_dir, out, &project)) != 0) {
+        return rc;
     }
 
     if (strcmp(arch, "amd64") != 0 && strcmp(arch, "arm64") != 0 &&

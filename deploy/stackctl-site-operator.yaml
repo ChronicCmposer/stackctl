@@ -1,0 +1,113 @@
+# Introduced in stackctl v0.4.0 -- canonical static-site operator stack; re-copy on upgrade.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: stackctl account-global static-site operator stack - IAM operator user for site deploy and CloudFront invalidation.
+Parameters:
+  ProjectName:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9]+$"
+    Description: Project identifier - hyphen-free and equal to the stack name prefix.
+  SiteBucketName:
+    Type: String
+    Description: Live site bucket name (first entry of DOMAIN_NAMES), derived by stackctl provision.
+  VideoBucketName:
+    Type: String
+    Description: Video staging bucket name (<first DOMAIN_NAMES entry>-video), derived by stackctl provision.
+Resources:
+  SiteOperatorUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Ref ProjectName
+      ManagedPolicyArns:
+        - !Ref SiteOperatorPolicy
+  SiteOperatorPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub ${ProjectName}-site-operator
+      Description: Operator policy for static-site deploy and CloudFront invalidation.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: SiteVideoBucketAccess
+            Effect: Allow
+            Action:
+              - s3:ListBucket
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource:
+              - !Sub arn:aws:s3:::${SiteBucketName}
+              - !Sub arn:aws:s3:::${SiteBucketName}/*
+              - !Sub arn:aws:s3:::${VideoBucketName}
+              - !Sub arn:aws:s3:::${VideoBucketName}/*
+          # The site infra stack creates and configures the two buckets and the
+          # bucket policy through CloudFormation's S3 resource handlers, which
+          # issue these bucket-level calls under the caller's identity.
+          - Sid: SiteBucketLifecycle
+            Effect: Allow
+            Action:
+              - s3:CreateBucket
+              - s3:DeleteBucket
+              - s3:GetBucketLocation
+              - s3:GetBucketAcl
+              - s3:GetBucketVersioning
+              - s3:PutBucketVersioning
+              - s3:GetBucketTagging
+              - s3:PutBucketTagging
+              - s3:TagResource
+              - s3:UntagResource
+              - s3:GetBucketPublicAccessBlock
+              - s3:PutBucketPublicAccessBlock
+              - s3:GetEncryptionConfiguration
+              - s3:PutEncryptionConfiguration
+              - s3:DeleteBucketEncryption
+              - s3:GetBucketOwnershipControls
+              - s3:PutBucketOwnershipControls
+              - s3:GetBucketPolicy
+              - s3:PutBucketPolicy
+              - s3:DeleteBucketPolicy
+              - s3:ListBucket
+            Resource:
+              - !Sub arn:aws:s3:::${SiteBucketName}
+              - !Sub arn:aws:s3:::${VideoBucketName}
+          - Sid: CloudFrontInvalidate
+            Effect: Allow
+            Action:
+              - cloudfront:CreateInvalidation
+              - cloudfront:GetInvalidation
+              - cloudfront:GetDistribution
+            Resource: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/*
+          # CloudFormation's CloudFront handlers create the distribution and
+          # origin access control under the caller's identity.
+          - Sid: CloudFrontLifecycle
+            Effect: Allow
+            Action:
+              - cloudfront:CreateDistribution
+              - cloudfront:DeleteDistribution
+              - cloudfront:GetDistributionConfig
+              - cloudfront:UpdateDistribution
+              - cloudfront:CreateOriginAccessControl
+              - cloudfront:DeleteOriginAccessControl
+              - cloudfront:GetOriginAccessControl
+              - cloudfront:GetOriginAccessControlConfig
+              - cloudfront:UpdateOriginAccessControl
+              - cloudfront:ListTagsForResource
+              - cloudfront:TagResource
+              - cloudfront:UntagResource
+            Resource:
+              - !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/*
+              - !Sub arn:aws:cloudfront::${AWS::AccountId}:origin-access-control/*
+          - Sid: StackDeploy
+            Effect: Allow
+            Action:
+              - cloudformation:GetTemplateSummary
+              - cloudformation:CreateChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:DeleteChangeSet
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeStackEvents
+              - cloudformation:DeleteStack
+            Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-*/*
+Outputs:
+  OperatorUserName:
+    Value: !Ref SiteOperatorUser

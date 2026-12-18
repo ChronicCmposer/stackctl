@@ -39,6 +39,7 @@ cc_test(
     ],
     data = [
         "//deploy:stackctl-infra.yaml",
+        "//deploy:stackctl-site-infra.yaml",
         "//deploy/check:testdata/bad_infra_bucket.yaml",
     ],
     features = ["-supports_dynamic_linker"],

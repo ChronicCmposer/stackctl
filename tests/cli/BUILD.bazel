@@ -52,3 +52,12 @@ sh_test(
         "//core/cli/dispatch:stackctl",
     ],
 )
+
+# Site-kind verb guards: every instance-only verb and `deploy --tag` must exit 1
+# with an actionable message naming the verb and PROJECT_KIND=site before AWS.
+sh_test(
+    name = "site_guards_test",
+    srcs = ["site_guards_test.sh"],
+    args = ["$(rootpath //core/cli/dispatch:stackctl)"],
+    data = ["//core/cli/dispatch:stackctl"],
+)

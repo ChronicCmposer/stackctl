@@ -176,6 +176,8 @@ int main(void) {
 
     expect_file(0, "deploy/stackctl-operator.yaml", TC_MODE_OPERATOR);
     expect_file(0, "deploy/stackctl-infra.yaml", TC_MODE_INFRA);
+    expect_file(0, "deploy/stackctl-site-operator.yaml", TC_MODE_SITE_OPERATOR);
+    expect_file(0, "deploy/stackctl-site-infra.yaml", TC_MODE_SITE_INFRA);
 
     /* Each negative fixture is otherwise-valid and violates exactly the one
      * named rule, so a regression in any single check fails its own test. */
@@ -502,6 +504,54 @@ int main(void) {
                              TC_MODE_OPERATOR, scope_diagnostics[2], "s3:PutObject");
     expect_fixture_violation("deploy/check/testdata/ci_decoy_enforced.yaml",
                              TC_MODE_OPERATOR, scope_diagnostics[2], "s3:PutObject");
+
+    /* Site operator mode: required params/outputs, EC2 rejection, operator user
+     * policy grants for both buckets, CloudFront invalidation and stack deploy. */
+    expect_fixture_clean("deploy/check/testdata/site_operator_valid.yaml",
+                         TC_MODE_SITE_OPERATOR, scope_diagnostics,
+                         scope_diagnostic_count);
+    expect_fixture_violation("deploy/check/testdata/bad_site_operator_missing_param.yaml",
+                             TC_MODE_SITE_OPERATOR,
+                             "missing required parameter SiteBucketName", NULL);
+    expect_fixture_violation("deploy/check/testdata/bad_site_operator_missing_output.yaml",
+                             TC_MODE_SITE_OPERATOR,
+                             "missing required output OperatorUserName", NULL);
+    expect_fixture_violation("deploy/check/testdata/bad_site_operator_ec2_resource.yaml",
+                             TC_MODE_SITE_OPERATOR,
+                             "site operator template must not contain EC2 resource "
+                             "StrayInstance", NULL);
+    expect_fixture_violation(
+        "deploy/check/testdata/bad_site_operator_missing_invalidation.yaml",
+        TC_MODE_SITE_OPERATOR,
+        "site operator policy is missing required action cloudfront:GetDistribution",
+        NULL);
+
+    /* Site infra mode: required params/outputs, EC2 rejection, bucket
+     * invariants, error-code mapping and TLS minimum. */
+    expect_fixture_clean("deploy/check/testdata/site_infra_valid.yaml",
+                         TC_MODE_SITE_INFRA, scope_diagnostics,
+                         scope_diagnostic_count);
+    expect_fixture_violation("deploy/check/testdata/bad_site_infra_missing_param.yaml",
+                             TC_MODE_SITE_INFRA,
+                             "missing required parameter CertificateArn", NULL);
+    expect_fixture_violation("deploy/check/testdata/bad_site_infra_missing_output.yaml",
+                             TC_MODE_SITE_INFRA,
+                             "missing required output DistributionId", NULL);
+    expect_fixture_violation("deploy/check/testdata/bad_site_infra_ec2_resource.yaml",
+                             TC_MODE_SITE_INFRA,
+                             "site infra template must not contain EC2 resource "
+                             "StrayInstance", NULL);
+    expect_fixture_violation("deploy/check/testdata/bad_site_infra_error_mapping.yaml",
+                             TC_MODE_SITE_INFRA,
+                             "CustomErrorResponses must map 404 errors to 200 /index.html",
+                             NULL);
+    expect_fixture_violation("deploy/check/testdata/bad_site_infra_bucket.yaml",
+                             TC_MODE_SITE_INFRA,
+                             "bucket SiteBucket must use SSE-S3 (AES256)", NULL);
+    expect_fixture_violation("deploy/check/testdata/bad_site_infra_tls.yaml",
+                             TC_MODE_SITE_INFRA,
+                             "ViewerCertificate.MinimumProtocolVersion must be "
+                             "TLSv1.2_2021", NULL);
 
     if (g_failures != 0) {
         fprintf(stderr, "%d/%d checks failed\n", g_failures, g_checks);

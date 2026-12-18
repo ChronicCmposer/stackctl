@@ -1756,6 +1756,131 @@ static int prod_publish_release(void *ud, const char *bucket, const char *tag,
     return rc;
 }
 
+/*
+ * Invoke the project-owned site deploy plugin exactly once:
+ *   BAZEL_COMMAND run --config=<BAZEL_RELEASE_CONFIG> <DEPLOY_PLUGIN> -- deploy
+ * with working directory = repo root. argv is passed straight to execvp (no
+ * shell string), stdout/stderr inherit the operator streams, and the plugin
+ * environment is the documented STACKCTL_* context.
+ */
+static int prod_run_deploy_plugin(void *ud, const deploy_plugin_invocation *inv) {
+    const struct prod_context *ctx = ud;
+    FILE *err = ctx != NULL && ctx->err != NULL ? ctx->err : stderr;
+    char config_arg[300];
+    char *argv[7];
+    pid_t pid;
+    int status;
+    int rc;
+
+    if (inv == NULL || inv->repo_root == NULL || inv->bazel_command == NULL ||
+        inv->bazel_command[0] == '\0' || inv->plugin_label == NULL ||
+        inv->plugin_label[0] == '\0' ||
+        !config_bazel_release_config_is_valid(inv->release_config)) {
+        fprintf(err, "stackctl: invalid site deploy plugin invocation\n");
+        return CLI_EXIT_USAGE;
+    }
+    if (deploy_validate_targets(inv->plugin_label) != 0 ||
+        strchr(inv->plugin_label, ',') != NULL) {
+        fprintf(err, "stackctl: invalid DEPLOY_PLUGIN label %s\n",
+                inv->plugin_label);
+        return CLI_EXIT_USAGE;
+    }
+    rc = snprintf(config_arg, sizeof(config_arg), "--config=%s",
+                  inv->release_config);
+    if (rc < 0 || (size_t)rc >= sizeof(config_arg)) {
+        return CLI_EXIT_USAGE;
+    }
+    argv[0] = (char *)inv->bazel_command;
+    argv[1] = (char *)"run";
+    argv[2] = config_arg;
+    argv[3] = (char *)inv->plugin_label;
+    argv[4] = (char *)"--";
+    argv[5] = (char *)"deploy";
+    argv[6] = NULL;
+
+    pid = fork();
+    if (pid < 0) {
+        fprintf(err, "stackctl: cannot start the site deploy plugin: %s\n",
+                strerror(errno));
+        return CLI_EXIT_AWS;
+    }
+    if (pid == 0) {
+        const char *tag = inv->tag != NULL ? inv->tag : "";
+        const char *commit = inv->commit != NULL ? inv->commit : "";
+        const char *region = inv->region != NULL ? inv->region : "";
+        const char *project = inv->project != NULL ? inv->project : "";
+        const char *config_dir = inv->config_dir != NULL ? inv->config_dir : "";
+        const char *release_files =
+            inv->release_files != NULL ? inv->release_files : "";
+        const char *dist_id =
+            inv->distribution_id != NULL ? inv->distribution_id : "";
+        const char *dist_domain = inv->distribution_domain != NULL
+                                      ? inv->distribution_domain
+                                      : "";
+        const char *site_bucket = inv->site_bucket != NULL ? inv->site_bucket : "";
+        const char *video_bucket =
+            inv->video_bucket != NULL ? inv->video_bucket : "";
+        int ok = 1;
+
+        if (chdir(inv->repo_root) != 0) {
+            _exit(127);
+        }
+        ok = ok && setenv("STACKCTL_TAG", tag, 1) == 0;
+        ok = ok && setenv("STACKCTL_COMMIT", commit, 1) == 0;
+        ok = ok && setenv("STACKCTL_REGION", region, 1) == 0;
+        ok = ok && setenv("STACKCTL_PROJECT", project, 1) == 0;
+        ok = ok && setenv("STACKCTL_CONFIG_DIR", config_dir, 1) == 0;
+        ok = ok && setenv("STACKCTL_RELEASE_FILES", release_files, 1) == 0;
+        ok = ok && setenv("STACKCTL_DISTRIBUTION_ID", dist_id, 1) == 0;
+        ok = ok && setenv("STACKCTL_DISTRIBUTION_DOMAIN", dist_domain, 1) == 0;
+        ok = ok && setenv("STACKCTL_SITE_BUCKET", site_bucket, 1) == 0;
+        ok = ok && setenv("STACKCTL_VIDEO_BUCKET", video_bucket, 1) == 0;
+        if (inv->dry_run != 0) {
+            ok = ok && setenv("STACKCTL_DRY_RUN", "1", 1) == 0;
+        } else {
+            (void)unsetenv("STACKCTL_DRY_RUN");
+        }
+        if (!ok) {
+            _exit(127);
+        }
+        execvp(inv->bazel_command, argv);
+        _exit(127);
+    }
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            fprintf(err, "stackctl: wait for the site deploy plugin failed: %s\n",
+                    strerror(errno));
+            return CLI_EXIT_AWS;
+        }
+    }
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+
+        if (code != 0) {
+            fprintf(err,
+                    "stackctl: site deploy plugin %s exited with status %d\n",
+                    inv->plugin_label != NULL ? inv->plugin_label : "(unset)",
+                    code);
+            return CLI_EXIT_AWS;
+        }
+        return CLI_EXIT_OK;
+    }
+    if (WIFSIGNALED(status)) {
+        fprintf(err,
+                "stackctl: site deploy plugin %s terminated by signal %d\n",
+                inv->plugin_label != NULL ? inv->plugin_label : "(unset)",
+                WTERMSIG(status));
+    } else {
+        fprintf(err, "stackctl: site deploy plugin %s failed\n",
+                inv->plugin_label != NULL ? inv->plugin_label : "(unset)");
+    }
+    return CLI_EXIT_AWS;
+}
+
+int deploy_prod_plugin_for_test(const deploy_plugin_invocation *invocation) {
+    return prod_run_deploy_plugin(NULL, invocation);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Production CFN vtable                                                     */
 /* ------------------------------------------------------------------------- */
@@ -2307,6 +2432,28 @@ int deploy_prod_publish_paths_after_preflight_for_test(
     return rc;
 }
 
+/* Enumerate and validate the built release files for the site plugin. */
+static int prod_resolve_release_files(void *ud, const char *repo_root,
+                                      const char *targets, char **paths_out) {
+    struct prod_context *ctx = ud;
+    int rc;
+
+    if (ctx == NULL || paths_out == NULL) {
+        return CLI_EXIT_FRESHNESS;
+    }
+    rc = prod_preflight_publish(ud, repo_root, targets);
+    if (rc != CLI_EXIT_OK) {
+        return rc;
+    }
+    if (take_publish_paths(ctx, repo_root, targets, paths_out) != 0) {
+        fprintf(ctx->err != NULL ? ctx->err : stderr,
+                "stackctl: cannot enumerate release artifacts with bazel "
+                "cquery; build the release targets or drop --skip-build\n");
+        return CLI_EXIT_FRESHNESS;
+    }
+    return CLI_EXIT_OK;
+}
+
 static const deploy_ops complete_ops = {
     .preflight_local = prod_preflight_local,
     .preflight_publish = prod_preflight_publish,
@@ -2339,6 +2486,8 @@ static const deploy_ops complete_ops = {
     .delete_stack = prod_delete_stack,
     .read_template = prod_read_template,
     .read_template_path = prod_read_template_path,
+    .resolve_release_files = prod_resolve_release_files,
+    .run_deploy_plugin = prod_run_deploy_plugin,
 };
 
 /* ------------------------------------------------------------------------- */
@@ -2640,6 +2789,7 @@ typedef struct deploy_cs_outcome {
     size_t change_count;
     int executed;
     int unchanged;
+    int aborted;
 } deploy_cs_outcome;
 
 /*
@@ -2667,6 +2817,7 @@ static int run_change_set(deploy_env *env, const deploy_ops *ops, void *ud,
     out->change_count = 0;
     out->executed = 0;
     out->unchanged = 0;
+    out->aborted = 0;
 
     spec.stack_name = stack;
     spec.change_set_name = change_set_name;
@@ -2706,6 +2857,8 @@ static int run_change_set(deploy_env *env, const deploy_ops *ops, void *ud,
         if (env->json != 0) {
             report_json(env, stack, 0, 0, "unchanged", current_stack, params,
                         param_count);
+        } else if (cli_project_is_site(env->cfg)) {
+            fprintf(env->out, "%s: no changes\n", stack);
         } else {
             fprintf(env->out, "%s: no changes (release %s recorded)\n", stack,
                     env->tag);
@@ -2730,6 +2883,8 @@ static int run_change_set(deploy_env *env, const deploy_ops *ops, void *ud,
         if (env->json != 0) {
             report_json(env, stack, 0, 0, "unchanged", current_stack, params,
                         param_count);
+        } else if (cli_project_is_site(env->cfg)) {
+            fprintf(env->out, "%s: no changes\n", stack);
         } else {
             fprintf(env->out, "%s: no changes (release %s recorded)\n", stack,
                     env->tag);
@@ -2789,6 +2944,7 @@ static int run_change_set(deploy_env *env, const deploy_ops *ops, void *ud,
             }
             ops->change_set_free(ud, &change_set);
             out->unchanged = 1;
+            out->aborted = 1;
             return CLI_EXIT_OK;
         }
     }
@@ -2856,6 +3012,459 @@ static int publish_and_verify(deploy_env *env, const deploy_ops *ops, void *ud,
     return CLI_EXIT_OK;
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* Site-kind deploy                                                          */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Compute the local release manifest sha256 from the built RELEASE_TARGETS
+ * output paths (newline-separated). The manifest format matches the instance
+ * path (`<sha256>  <basename>` per line) but is computed locally: for a site
+ * project the plugin owns archives and S3 layout, so stackctl records only a
+ * content digest over the built release files.
+ */
+static int site_release_manifest_sha(const char *paths, char *sha_out,
+                                     size_t cap) {
+    buffer manifest = {0};
+    const char *cursor = paths;
+    size_t entries = 0;
+
+    if (paths == NULL || paths[0] == '\0') {
+        return CLI_EXIT_FRESHNESS;
+    }
+    while (cursor != NULL && *cursor != '\0') {
+        const char *newline = strchr(cursor, '\n');
+        size_t len = newline != NULL ? (size_t)(newline - cursor)
+                                     : strlen(cursor);
+
+        if (len > 0 && len < PATH_MAX) {
+            char path[PATH_MAX];
+            FILE *file;
+            long size;
+            char *data;
+            char digest[65];
+            char line[PATH_MAX + 80];
+            const char *slash;
+
+            memcpy(path, cursor, len);
+            path[len] = '\0';
+            file = fopen(path, "rb");
+            if (file == NULL || fseek(file, 0, SEEK_END) != 0 ||
+                (size = ftell(file)) < 0) {
+                fprintf(stderr, "stackctl: cannot read release artifact %s: %s\n",
+                        path, strerror(errno != 0 ? errno : EIO));
+                if (file != NULL) {
+                    fclose(file);
+                }
+                free(manifest.data);
+                return CLI_EXIT_FRESHNESS;
+            }
+            rewind(file);
+            data = malloc((size_t)size + 1);
+            if (data == NULL) {
+                fclose(file);
+                free(manifest.data);
+                return ENOMEM;
+            }
+            if (fread(data, 1, (size_t)size, file) != (size_t)size) {
+                free(data);
+                fclose(file);
+                free(manifest.data);
+                return CLI_EXIT_FRESHNESS;
+            }
+            fclose(file);
+            sha256_hex(data, (size_t)size, digest);
+            free(data);
+            slash = strrchr(path, '/');
+            if (deploy_manifest_line(digest,
+                                     slash != NULL ? slash + 1 : path, line,
+                                     sizeof(line)) != 0) {
+                free(manifest.data);
+                return ENAMETOOLONG;
+            }
+            if (buffer_append(&manifest, line, strlen(line)) != 0) {
+                free(manifest.data);
+                return ENOMEM;
+            }
+            entries++;
+        }
+        cursor = newline != NULL ? newline + 1 : NULL;
+    }
+    if (entries == 0) {
+        free(manifest.data);
+        return CLI_EXIT_FRESHNESS;
+    }
+    {
+        char digest[65];
+
+        sha256_hex(manifest.data, manifest.len, digest);
+        snprintf(sha_out, cap, "%s", digest);
+    }
+    free(manifest.data);
+    return CLI_EXIT_OK;
+}
+
+int deploy_site_manifest_sha_for_test(const char *paths, char *sha_out,
+                                      size_t cap) {
+    return site_release_manifest_sha(paths, sha_out, cap);
+}
+
+static void build_site_params(const deploy_env *env, const char *project,
+                              const char *release_tag, const char *release_sha,
+                              libaws_cfn_parameter *params,
+                              size_t *param_count) {
+    *param_count = 0;
+    add_param(params, param_count, "ProjectName", project);
+    add_param(params, param_count, "CertificateArn",
+              config_get(env->cfg, "CERTIFICATE_ARN"));
+    add_param(params, param_count, "DomainNames",
+              config_get(env->cfg, "DOMAIN_NAMES"));
+    add_param(params, param_count, "ReleaseTag",
+              release_tag != NULL ? release_tag : "");
+    add_param(params, param_count, "ReleaseManifestSha256",
+              release_sha != NULL ? release_sha : "");
+}
+
+static void copy_stack_output(const libaws_cfn_stack *stack, const char *key,
+                              char *out, size_t cap) {
+    const char *value = stack != NULL ? libaws_cfn_stack_output(stack, key)
+                                      : NULL;
+
+    snprintf(out, cap, "%s", value != NULL ? value : "");
+}
+
+static void build_site_plugin_invocation(
+    const deploy_env *env, const char *repo_root, const char *project,
+    const char *region, const char *release_files, const char *dist_id,
+    const char *dist_domain, const char *site_bucket, const char *video_bucket,
+    int dry_run, deploy_plugin_invocation *inv) {
+    memset(inv, 0, sizeof(*inv));
+    inv->repo_root = repo_root;
+    inv->bazel_command = config_get(env->cfg, "BAZEL_COMMAND");
+    inv->release_config = config_get(env->cfg, "BAZEL_RELEASE_CONFIG");
+    inv->plugin_label = config_get(env->cfg, "DEPLOY_PLUGIN");
+    inv->tag = env->tag;
+    inv->commit = env->commit;
+    inv->region = region;
+    inv->project = project;
+    inv->config_dir = env->config_dir;
+    inv->release_files = release_files;
+    inv->distribution_id = dist_id;
+    inv->distribution_domain = dist_domain;
+    inv->site_bucket = site_bucket;
+    inv->video_bucket = video_bucket;
+    inv->dry_run = dry_run;
+}
+
+/*
+ * PROJECT_KIND=site deploy branch: the same provenance/freshness/identity
+ * gates as instance mode, then create/update `<project>-infra` from the
+ * consumer's deploy/stackctl-infra.yaml (site-infra contract), invoke the
+ * project-owned DEPLOY_PLUGIN once with the stack outputs, and on success
+ * record the release identity on the stack. No S3 release prefixes exist for
+ * a site project, so there is no prune step.
+ */
+static int site_deploy_run(deploy_env *env, const deploy_ops *ops, void *ud,
+                           const char *repo_root, const char *template_source,
+                           const char *project, const char *region,
+                           const char *targets) {
+    char stack[LIBAWS_CFN_STACK_NAME_MAX];
+    char change_set_name[LIBAWS_CFN_CHANGE_SET_NAME_MAX];
+    char create_change_set_name[LIBAWS_CFN_CHANGE_SET_NAME_MAX];
+    char record_change_set_name[LIBAWS_CFN_CHANGE_SET_NAME_MAX];
+    libaws_ctx *aws = NULL;
+    libaws_cfn_client *client = NULL;
+    libaws_cfn_stack_list stacks = {0};
+    libaws_cfn_change_set_type type = LIBAWS_CFN_CHANGE_SET_TYPE_CREATE;
+    int prior_review = 0;
+    libaws_cfn_parameter params[16] = {0};
+    size_t param_count = 0;
+    libaws_cfn_tag tags[2] = {0};
+    size_t tag_count = 0;
+    const libaws_cfn_stack *current_stack = NULL;
+    char prior_tag[128] = {0};
+    char prior_sha[128] = {0};
+    char dist_id[LIBAWS_CFN_OUTPUT_VALUE_MAX] = {0};
+    char dist_domain[LIBAWS_CFN_OUTPUT_VALUE_MAX] = {0};
+    char site_bucket[LIBAWS_CFN_OUTPUT_VALUE_MAX] = {0};
+    char video_bucket[LIBAWS_CFN_OUTPUT_VALUE_MAX] = {0};
+    char *release_paths = NULL;
+    deploy_plugin_invocation inv;
+    deploy_cs_outcome outcome = {0};
+    int rc;
+
+    if (ops->resolve_release_files == NULL || ops->run_deploy_plugin == NULL) {
+        return CLI_EXIT_USAGE;
+    }
+    snprintf(stack, sizeof(stack), "%s-infra", project);
+    snprintf(change_set_name, sizeof(change_set_name), "%s-infra-deploy",
+             project);
+    snprintf(create_change_set_name, sizeof(create_change_set_name),
+             "%s-infra-create", project);
+    snprintf(record_change_set_name, sizeof(record_change_set_name),
+             "%s-infra-record", project);
+
+    /* Local release enumeration + manifest digest before any AWS mutation. */
+    rc = ops->resolve_release_files(ud, repo_root, targets, &release_paths);
+    if (rc != CLI_EXIT_OK) {
+        rc = rc == CLI_EXIT_FRESHNESS ? rc : CLI_EXIT_FRESHNESS;
+        goto done;
+    }
+    rc = site_release_manifest_sha(release_paths, env->manifest_sha,
+                                   sizeof(env->manifest_sha));
+    if (rc != CLI_EXIT_OK) {
+        fprintf(env->err,
+                "stackctl: cannot compute the release manifest sha256 from "
+                "the built release artifacts\n");
+        rc = CLI_EXIT_FRESHNESS;
+        goto done;
+    }
+
+    rc = ops->aws_init(ud, project, &aws);
+    if (rc != 0) {
+        fprintf(env->err, "stackctl: cannot authenticate as %s\n", project);
+        rc = CLI_EXIT_AWS;
+        goto done;
+    }
+    rc = ops->cfn_create(ud, aws, &client);
+    if (rc != 0) {
+        rc = CLI_EXIT_AWS;
+        goto done;
+    }
+    if (ops->assert_identity != NULL) {
+        rc = ops->assert_identity(ud, aws, project);
+        if (rc != CLI_EXIT_OK) {
+            goto done;
+        }
+    }
+
+    rc = ops->describe_stacks(ud, client, region, stack, &stacks);
+    if (rc == ENOENT || (rc == 0 && stacks.count == 0)) {
+        type = LIBAWS_CFN_CHANGE_SET_TYPE_CREATE;
+    } else if (rc != 0) {
+        fprintf(env->err, "stackctl: cannot describe %s\n", stack);
+        rc = CLI_EXIT_AWS;
+        goto done;
+    } else {
+        libaws_cfn_stack_status status = stacks.items[0].status;
+
+        if (libaws_cfn_stack_status_is_in_progress(status)) {
+            fprintf(env->err,
+                    "stackctl: another operation is in progress on %s\n",
+                    stack);
+            rc = CLI_EXIT_AWS;
+            goto done;
+        }
+        if (status_is_healthy(status)) {
+            type = LIBAWS_CFN_CHANGE_SET_TYPE_UPDATE;
+        } else if (status == LIBAWS_CFN_STACK_STATUS_REVIEW_IN_PROGRESS) {
+            type = LIBAWS_CFN_CHANGE_SET_TYPE_CREATE;
+            prior_review = 1;
+        } else if (status == LIBAWS_CFN_STACK_STATUS_ROLLBACK_COMPLETE) {
+            fprintf(env->err,
+                    "stackctl: %s is in ROLLBACK_COMPLETE (failed create); "
+                    "delete the stack, then re-run deploy\n",
+                    stack);
+            rc = CLI_EXIT_AWS;
+            goto done;
+        } else if (status == LIBAWS_CFN_STACK_STATUS_UPDATE_ROLLBACK_FAILED) {
+            fprintf(env->err,
+                    "stackctl: %s is in UPDATE_ROLLBACK_FAILED; run "
+                    "`aws cloudformation continue-update-rollback` (manual)\n",
+                    stack);
+            rc = CLI_EXIT_AWS;
+            goto done;
+        } else if (status == LIBAWS_CFN_STACK_STATUS_DELETE_FAILED) {
+            fprintf(env->err,
+                    "stackctl: %s is in DELETE_FAILED; inspect and remove the "
+                    "failed resources, then re-run deploy\n",
+                    stack);
+            rc = CLI_EXIT_AWS;
+            goto done;
+        } else {
+            fprintf(env->err, "stackctl: %s is in %s; refusing to proceed\n",
+                    stack, libaws_cfn_stack_status_string(status));
+            rc = CLI_EXIT_AWS;
+            goto done;
+        }
+    }
+    current_stack = stacks.count > 0 ? &stacks.items[0] : NULL;
+    if (current_stack != NULL) {
+        const char *pinned =
+            libaws_cfn_stack_tag(current_stack, "stackctl:release-tag");
+        const char *pinned_sha =
+            libaws_cfn_stack_tag(current_stack, "stackctl:release-sha");
+
+        if (pinned != NULL) {
+            snprintf(prior_tag, sizeof(prior_tag), "%s", pinned);
+        }
+        if (pinned_sha != NULL) {
+            snprintf(prior_sha, sizeof(prior_sha), "%s", pinned_sha);
+        }
+        copy_stack_output(current_stack, "DistributionId", dist_id,
+                          sizeof(dist_id));
+        copy_stack_output(current_stack, "DistributionDomainName", dist_domain,
+                          sizeof(dist_domain));
+        copy_stack_output(current_stack, "SiteBucketName", site_bucket,
+                          sizeof(site_bucket));
+        copy_stack_output(current_stack, "VideoBucketName", video_bucket,
+                          sizeof(video_bucket));
+    }
+
+    if (env->dry_run != 0) {
+        /* Dry run: no change set, no stack write, no plugin mutation; the
+         * plugin still gets STACKCTL_DRY_RUN=1 and the current outputs. */
+        build_site_plugin_invocation(env, repo_root, project, region,
+                                     release_paths, dist_id, dist_domain,
+                                     site_bucket, video_bucket, 1, &inv);
+        rc = ops->run_deploy_plugin(ud, &inv);
+        if (rc != CLI_EXIT_OK) {
+            goto done;
+        }
+        build_site_params(env, project, env->tag, env->manifest_sha, params,
+                          &param_count);
+        if (env->json != 0) {
+            report_json(env, stack, 0, 0, "dry-run", current_stack, params,
+                        param_count);
+        } else {
+            fprintf(env->out,
+                    "release: %s (dry-run: nothing published or applied)\n",
+                    env->tag);
+            fprintf(env->out, "%s: no change set created\n", stack);
+            (void)deploy_param_diff_write(env->out, current_stack, params,
+                                          param_count);
+        }
+        rc = CLI_EXIT_OK;
+        goto done;
+    }
+
+    /* Apply the infra stack (bootstrap CREATE carries no release identity;
+     * an UPDATE preserves the prior release identity until the plugin
+     * succeeds and the record step runs). */
+    if (type == LIBAWS_CFN_CHANGE_SET_TYPE_CREATE) {
+        build_site_params(env, project, "", "", params, &param_count);
+        if (env->json == 0) {
+            fprintf(env->out,
+                    "stackctl: bootstrapping %s before deploying release %s\n",
+                    stack, env->tag);
+        }
+        rc = run_change_set(env, ops, ud, client, region, stack,
+                            create_change_set_name,
+                            LIBAWS_CFN_CHANGE_SET_TYPE_CREATE, params,
+                            param_count, NULL, 0, template_source, 1,
+                            prior_review, current_stack, 0, &outcome);
+    } else {
+        build_site_params(env, project, prior_tag, prior_sha, params,
+                          &param_count);
+        if (prior_tag[0] != '\0' && prior_sha[0] != '\0') {
+            (void)add_release_tags(tags, &tag_count, prior_tag, prior_sha);
+        }
+        rc = run_change_set(env, ops, ud, client, region, stack,
+                            change_set_name, type, params, param_count, tags,
+                            tag_count, template_source, 1, prior_review,
+                            current_stack, 0, &outcome);
+    }
+    if (rc != CLI_EXIT_OK) {
+        goto done;
+    }
+    if (outcome.aborted != 0) {
+        rc = CLI_EXIT_OK;
+        goto done;
+    }
+    if (outcome.executed == 0) {
+        /* The apply change set was a no-op, so it did not prompt. Ask before
+         * the plugin performs any site writes. */
+        int decision = env->confirm != NULL
+                           ? env->confirm(env->confirm_ud, "deploy? [y/N] ")
+                           : CLI_CONFIRM_NONINTERACTIVE;
+
+        if (decision == CLI_CONFIRM_NONINTERACTIVE ||
+            decision == CLI_CONFIRM_EOF) {
+            fprintf(env->err,
+                    "stackctl: refusing to apply non-interactively without "
+                    "--yes\n");
+            rc = CLI_EXIT_USAGE;
+            goto done;
+        }
+        if (decision != CLI_CONFIRM_YES) {
+            if (env->json != 0) {
+                report_json(env, stack, 0, 0, "aborted", current_stack, params,
+                            param_count);
+            } else {
+                fprintf(env->out, "aborted\n");
+            }
+            rc = CLI_EXIT_OK;
+            goto done;
+        }
+    }
+
+    /* Refresh the stack outputs after any executed update. */
+    if (outcome.executed != 0) {
+        ops->stack_list_free(ud, &stacks);
+        memset(&stacks, 0, sizeof(stacks));
+        current_stack = NULL;
+        rc = ops->describe_stacks(ud, client, region, stack, &stacks);
+        if (rc != 0 || stacks.count == 0) {
+            fprintf(env->err, "stackctl: cannot read outputs from %s\n",
+                    stack);
+            rc = CLI_EXIT_AWS;
+            goto done;
+        }
+        current_stack = &stacks.items[0];
+    }
+    copy_stack_output(current_stack, "DistributionId", dist_id,
+                      sizeof(dist_id));
+    copy_stack_output(current_stack, "DistributionDomainName", dist_domain,
+                      sizeof(dist_domain));
+    copy_stack_output(current_stack, "SiteBucketName", site_bucket,
+                      sizeof(site_bucket));
+    copy_stack_output(current_stack, "VideoBucketName", video_bucket,
+                      sizeof(video_bucket));
+
+    /* Invoke the project-owned plugin exactly once, after the stack update. */
+    build_site_plugin_invocation(env, repo_root, project, region,
+                                 release_paths, dist_id, dist_domain,
+                                 site_bucket, video_bucket, 0, &inv);
+    rc = ops->run_deploy_plugin(ud, &inv);
+    if (rc != CLI_EXIT_OK) {
+        goto done;
+    }
+
+    /* Record release state on the stack (same tags/params as instance). */
+    build_site_params(env, project, env->tag, env->manifest_sha, params,
+                      &param_count);
+    tag_count = 0;
+    rc = add_release_tags(tags, &tag_count, env->tag, env->manifest_sha);
+    if (rc != 0) {
+        fprintf(env->err,
+                "stackctl: cannot determine release identity for tagging\n");
+        rc = CLI_EXIT_USAGE;
+        goto done;
+    }
+    rc = run_change_set(env, ops, ud, client, region, stack,
+                        record_change_set_name, LIBAWS_CFN_CHANGE_SET_TYPE_UPDATE,
+                        params, param_count, tags, tag_count, template_source,
+                        0, 0, current_stack, 0, &outcome);
+    if (rc != CLI_EXIT_OK) {
+        goto done;
+    }
+    if (env->json != 0) {
+        report_json(env, stack, outcome.change_count, env->executed != 0,
+                    "deployed", current_stack, params, param_count);
+    } else {
+        fprintf(env->out, "%s: deployed release %s\n", stack, env->tag);
+    }
+    rc = CLI_EXIT_OK;
+
+done:
+    free(release_paths);
+    ops->stack_list_free(ud, &stacks);
+    ops->cfn_destroy(ud, client);
+    ops->aws_free(ud, aws);
+    return rc;
+}
+
 static int deploy_run_impl(deploy_env *env) {
     const deploy_ops *ops;
     void *ud;
@@ -2870,6 +3479,7 @@ static int deploy_run_impl(deploy_env *env) {
     const char *template_source = "";
     const char *template_override;
     int ami_pinned;
+    int site;
     char bucket[256];
     char stack[LIBAWS_CFN_STACK_NAME_MAX];
     char change_set_name[LIBAWS_CFN_CHANGE_SET_NAME_MAX];
@@ -2919,8 +3529,10 @@ static int deploy_run_impl(deploy_env *env) {
 
     project = config_project(env->cfg);
     region = config_region(env->cfg);
+    site = cli_project_is_site(env->cfg);
     targets = config_get(env->cfg, "RELEASE_TARGETS");
-    ami_pinned = strcmp(config_get(env->cfg, "AMI_POLICY"), "pinned") == 0;
+    ami_pinned = !site &&
+                 strcmp(config_get(env->cfg, "AMI_POLICY"), "pinned") == 0;
     snprintf(stack, sizeof(stack), "%s-infra", project);
     snprintf(change_set_name, sizeof(change_set_name), "%s-infra-deploy",
              project);
@@ -2971,7 +3583,8 @@ static int deploy_run_impl(deploy_env *env) {
         template_source = template_body;
         /* §6.3 structural contract, fail-closed before any AWS call. */
         rc = tc_check_buffer(template_path, template_source,
-                             strlen(template_source), TC_MODE_INFRA);
+                             strlen(template_source),
+                             site ? TC_MODE_SITE_INFRA : TC_MODE_INFRA);
         if (rc != 0) {
             fprintf(env->err,
                     "stackctl: template %s violates the §6.3 contract\n",
@@ -3032,6 +3645,14 @@ static int deploy_run_impl(deploy_env *env) {
                 return rc;
             }
         }
+    }
+
+    if (site) {
+        rc = site_deploy_run(env, ops, ud, repo_root, template_source, project,
+                             region, targets);
+        free(prod_ctx.pending_publish_paths);
+        free(template_body);
+        return rc;
     }
 
     rc = ops->resolve_bucket(ud, project, region, bucket, sizeof(bucket));
@@ -3480,6 +4101,13 @@ int cli_cmd_deploy(cli_ctx *ctx) {
     env.skip_build = cli_args_flag(&args, "skip-build");
     /* Keep the tag pointer valid until after deploy_run(). */
     env.cfg = cli_ctx_config(ctx);
+    if (env.tag_arg != NULL && cli_project_is_site(env.cfg)) {
+        cli_args_free(&args);
+        return cli_fail(
+            ctx, CLI_EXIT_USAGE,
+            "deploy --tag is not supported for PROJECT_KIND=site; roll back "
+            "by checking out the old tag and running `deploy`");
+    }
     env.config_dir = config_dir(env.cfg);
     if (env.config_dir == NULL) {
         cli_args_free(&args);

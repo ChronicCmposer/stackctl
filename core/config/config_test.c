@@ -115,14 +115,28 @@ static void write_text(const char *path, const char *text) {
     fclose(file);
 }
 
-static void write_env(const char *path, const kv *overrides, size_t count) {
+static const kv site_base[] = {
+    {"PROJECT", "cboyledev"},
+    {"REGION", "us-east-1"},
+    {"PROJECT_KIND", "site"},
+    {"DOMAIN_NAMES", "cboyle.dev,www.cboyle.dev"},
+    {"CERTIFICATE_ARN",
+     "arn:aws:acm:us-east-1:123456789012:certificate/01234567-89ab-cdef-0123-"
+     "456789abcdef"},
+    {"RELEASE_TARGETS", "//site:dist"},
+    {"DEPLOY_PLUGIN", "//tools:deploy-site"},
+};
+
+static void write_env_from(const kv *defaults, size_t defaults_len,
+                           const char *path, const kv *overrides,
+                           size_t count) {
     const char *keys[128];
     const char *values[128];
     size_t total = 0;
 
-    for (size_t i = 0; i < ARRAY_LEN(base); i++) {
-        keys[total] = base[i].key;
-        values[total] = base[i].value;
+    for (size_t i = 0; i < defaults_len; i++) {
+        keys[total] = defaults[i].key;
+        values[total] = defaults[i].value;
         total++;
     }
     for (size_t i = 0; i < count; i++) {
@@ -160,9 +174,14 @@ static void write_env(const char *path, const kv *overrides, size_t count) {
     fclose(file);
 }
 
-/* Build <root>/MODULE.bazel and <root>/deploy/aws/.env from base+overrides. */
-static void repo_with_env(const kv *overrides, size_t count, char **root_out,
-                          char **dir_out) {
+static void write_env(const char *path, const kv *overrides, size_t count) {
+    write_env_from(base, ARRAY_LEN(base), path, overrides, count);
+}
+
+/* Build <root>/MODULE.bazel and <root>/deploy/aws/.env from defaults+overrides. */
+static void repo_with_env_from(const kv *defaults, size_t defaults_len,
+                               const kv *overrides, size_t count,
+                               char **root_out, char **dir_out) {
     char *root = make_temp_root();
     char *dir = join_path(root, "deploy/aws");
     char *marker = join_path(root, "MODULE.bazel");
@@ -170,12 +189,19 @@ static void repo_with_env(const kv *overrides, size_t count, char **root_out,
 
     mkdir_p(dir);
     write_text(marker, "");
-    write_env(env, overrides, count);
+    write_env_from(defaults, defaults_len, env, overrides, count);
 
     free(marker);
     free(env);
     *root_out = root;
     *dir_out = dir;
+}
+
+/* Build <root>/MODULE.bazel and <root>/deploy/aws/.env from base+overrides. */
+static void repo_with_env(const kv *overrides, size_t count, char **root_out,
+                          char **dir_out) {
+    repo_with_env_from(base, ARRAY_LEN(base), overrides, count, root_out,
+                       dir_out);
 }
 
 /* Save/restore stderr around expected-failure loads. */
@@ -1429,6 +1455,177 @@ static void test_config_dir_accessor(void) {
     CHECK(config_dir(NULL) == NULL, "accessor is NULL-safe");
 }
 
+/* ------------------------------------------------------------------------- */
+/* PROJECT_KIND=site                                                         */
+/* ------------------------------------------------------------------------- */
+
+static stackctl_config *load_valid_site(const char *label,
+                                        const kv *overrides, size_t count,
+                                        char **root_out, char **dir_out) {
+    stackctl_config *cfg = NULL;
+    int rc;
+
+    repo_with_env_from(site_base, ARRAY_LEN(site_base), overrides, count,
+                       root_out, dir_out);
+    rc = config_load(*dir_out, 0, NULL, &cfg);
+    CHECK(rc == 0, label);
+    if (rc != 0) {
+        return NULL;
+    }
+    return cfg;
+}
+
+static void expect_site_invalid_msg(const char *label, const kv *overrides,
+                                    size_t count, const char *needle) {
+    char *root = NULL;
+    char *dir = NULL;
+    char *err_path;
+    stackctl_config *cfg = NULL;
+    char buffer[4096];
+    FILE *file;
+    size_t got;
+    int rc;
+
+    repo_with_env_from(site_base, ARRAY_LEN(site_base), overrides, count,
+                       &root, &dir);
+    err_path = join_path(root, "stderr.txt");
+    stderr_to(err_path);
+    rc = config_load(dir, 0, NULL, &cfg);
+    stderr_restore();
+    CHECK(rc != 0, label);
+    CHECK(cfg == NULL, label);
+    config_free(cfg);
+
+    file = fopen(err_path, "r");
+    CHECK(file != NULL, label);
+    if (file != NULL) {
+        got = fread(buffer, 1, sizeof buffer - 1, file);
+        buffer[got] = '\0';
+        fclose(file);
+        CHECK(strstr(buffer, needle) != NULL, label);
+    }
+
+    free(err_path);
+    free(root);
+    free(dir);
+}
+
+static void test_site_config(void) {
+    static const kv missing_project[] = {{"PROJECT", NULL}};
+    static const kv missing_region[] = {{"REGION", NULL}};
+    static const kv missing_domains[] = {{"DOMAIN_NAMES", NULL}};
+    static const kv missing_cert[] = {{"CERTIFICATE_ARN", NULL}};
+    static const kv missing_targets[] = {{"RELEASE_TARGETS", NULL}};
+    static const kv missing_plugin[] = {{"DEPLOY_PLUGIN", NULL}};
+    static const kv empty_domains[] = {{"DOMAIN_NAMES", ""}};
+    static const kv bad_kind[] = {{"PROJECT_KIND", "ec2"}};
+    static const kv empty_kind[] = {{"PROJECT_KIND", ""}};
+    static const kv dot_project[] = {{"PROJECT", "cboyle.dev"}};
+    static const kv upper_project[] = {{"PROJECT", "SeaboilDev"}};
+    static const kv explicit_instance[] = {{"PROJECT_KIND", "instance"}};
+    static const char *const refused_keys[] = {
+        "ARCH", "AMI_POLICY", "AMI_ID_AMD64", "AMI_ID_ARM64",
+        "AMI_SSM_AMD64", "AMI_SSM_ARM64", "INSTANCE_TYPES_AMD64",
+        "INSTANCE_TYPES_ARM64", "ROOT_VOLUME_SIZE", "ROOT_VOLUME_TYPE",
+        "KEY_NAME", "SSH_IDENTITY", "SSH_USER", "SSH_PORT", "OPERATOR_CIDR",
+        "INGRESS_TCP", "INGRESS_UDP", "DDNS_HOST", "DDNS_DOMAIN", "DDNS_ONBOX",
+        "SPOT_DEFAULT", "ENABLE_SPOT_ALERTS", "SPOT_ALERT_EMAIL",
+        "ENABLE_IMAGE_BUILDER", "IMAGE_BUILDER_PARENT_IMAGE",
+        "ENABLE_CI_USER", "BUCKET_MODULES", "SETUP_ENTRYPOINT", "SERVICE_UNIT",
+        "LOG_SOURCE_SPEC", "PERMISSIONS_BOUNDARY_ARN", "IP_ECHO_URL",
+    };
+    char *root = NULL;
+    char *dir = NULL;
+    stackctl_config *cfg;
+
+    /* A complete site config loads, with instance defaults preserved. */
+    cfg = load_valid_site("valid site config loads", NULL, 0, &root, &dir);
+    CHECK(cfg != NULL, "valid site config loads");
+    if (cfg != NULL) {
+        CHECK(strcmp(config_get(cfg, "PROJECT_KIND"), "site") == 0,
+              "PROJECT_KIND=site preserved");
+        CHECK(strcmp(config_get(cfg, "DOMAIN_NAMES"),
+                     "cboyle.dev,www.cboyle.dev") == 0,
+              "DOMAIN_NAMES preserved");
+        CHECK(strcmp(config_get(cfg, "CERTIFICATE_ARN"),
+                     "arn:aws:acm:us-east-1:123456789012:certificate/"
+                     "01234567-89ab-cdef-0123-456789abcdef") == 0,
+              "CERTIFICATE_ARN preserved");
+        CHECK(strcmp(config_get(cfg, "DEPLOY_PLUGIN"), "//tools:deploy-site") ==
+                  0,
+              "DEPLOY_PLUGIN preserved");
+        CHECK(strcmp(config_get(cfg, "BAZEL_COMMAND"), "bazel") == 0,
+              "site BAZEL_COMMAND default preserved");
+        CHECK(strcmp(config_get(cfg, "BAZEL_RELEASE_CONFIG"), "release") == 0,
+              "site BAZEL_RELEASE_CONFIG default preserved");
+    }
+    config_free(cfg);
+    free(root);
+    free(dir);
+
+    /* PROJECT_KIND absent defaults to instance (existing base config). */
+    cfg = load_valid_repo("default PROJECT_KIND is instance", NULL, 0, &root,
+                          &dir);
+    CHECK(cfg != NULL, "instance config loads");
+    if (cfg != NULL) {
+        CHECK(strcmp(config_get(cfg, "PROJECT_KIND"), "instance") == 0,
+              "absent PROJECT_KIND defaults to instance");
+    }
+    config_free(cfg);
+    free(root);
+    free(dir);
+
+    /* Explicit PROJECT_KIND=instance keeps the instance path. */
+    cfg = load_valid_repo("explicit PROJECT_KIND=instance", explicit_instance,
+                          ARRAY_LEN(explicit_instance), &root, &dir);
+    CHECK(cfg != NULL, "explicit instance config loads");
+    config_free(cfg);
+    free(root);
+    free(dir);
+
+    /* Each missing site-required key fails, naming the key. */
+    expect_site_invalid_msg("site requires PROJECT", missing_project,
+                            ARRAY_LEN(missing_project), "PROJECT");
+    expect_site_invalid_msg("site requires REGION", missing_region,
+                            ARRAY_LEN(missing_region), "REGION");
+    expect_site_invalid_msg("site requires DOMAIN_NAMES", missing_domains,
+                            ARRAY_LEN(missing_domains), "DOMAIN_NAMES");
+    expect_site_invalid_msg("site requires CERTIFICATE_ARN", missing_cert,
+                            ARRAY_LEN(missing_cert), "CERTIFICATE_ARN");
+    expect_site_invalid_msg("site requires RELEASE_TARGETS", missing_targets,
+                            ARRAY_LEN(missing_targets), "RELEASE_TARGETS");
+    expect_site_invalid_msg("site requires DEPLOY_PLUGIN", missing_plugin,
+                            ARRAY_LEN(missing_plugin), "DEPLOY_PLUGIN");
+    expect_site_invalid_msg("site rejects empty DOMAIN_NAMES", empty_domains,
+                            ARRAY_LEN(empty_domains), "DOMAIN_NAMES");
+
+    /* Invalid PROJECT_KIND is rejected. */
+    expect_site_invalid_msg("invalid PROJECT_KIND rejected", bad_kind,
+                            ARRAY_LEN(bad_kind), "PROJECT_KIND");
+    expect_site_invalid_msg("empty PROJECT_KIND rejected", empty_kind,
+                            ARRAY_LEN(empty_kind), "PROJECT_KIND");
+
+    /* PROJECT regex and length bound are unchanged in site mode. */
+    expect_site_invalid_msg("site rejects dotted PROJECT", dot_project,
+                            ARRAY_LEN(dot_project), "PROJECT");
+    expect_site_invalid_msg("site rejects uppercase PROJECT", upper_project,
+                            ARRAY_LEN(upper_project), "PROJECT");
+    cfg = load_valid_site("site accepts lowercase alphanumeric PROJECT", NULL,
+                          0, &root, &dir);
+    CHECK(cfg != NULL, "PROJECT=cboyledev accepted in site mode");
+    config_free(cfg);
+    free(root);
+    free(dir);
+
+    /* Every refused instance/EC2/SSH/DDNS key is rejected in site mode. */
+    for (size_t i = 0; i < ARRAY_LEN(refused_keys); i++) {
+        kv present[1] = {{refused_keys[i], "x"}};
+
+        expect_site_invalid_msg("refused key rejected in site mode", present, 1,
+                                refused_keys[i]);
+    }
+}
+
 int main(void) {
     test_parser();
     test_envfile_enumeration();
@@ -1449,6 +1646,7 @@ int main(void) {
     test_arch_list_variants();
     test_build_working_directory();
     test_config_dir_accessor();
+    test_site_config();
 
     if (failures != 0) {
         fprintf(stderr, "%d config test check(s) failed\n", failures);

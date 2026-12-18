@@ -129,6 +129,12 @@ int cli_cmd_reset_ddns(cli_ctx *ctx) {
     if (ctx == NULL) {
         return CLI_EXIT_USAGE;
     }
+    rc = cli_reject_verb_for_site(
+        cli_ctx_config(ctx), "reset-ddns",
+        "site projects have no DDNS record");
+    if (rc != CLI_EXIT_OK) {
+        return rc;
+    }
     rc = cli_ctx_parse_args(ctx, reset_ddns_option_specs,
                             reset_ddns_option_count, &args);
     if (rc != 0) {

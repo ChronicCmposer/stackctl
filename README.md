@@ -91,6 +91,67 @@ is the consumer checkout. `VERSION` is the single source of truth for the releas
 evaluating the module, and the hermetic `//:version_consistency_test` fails `bazel test //...`
 when the two drift.
 
+### Release builds and provenance
+
+`third_party/workspace-tools/` pins the shared `workspace-tools` `v0.1.1`
+release archives (`pin_amd64.json`, `pin_arm64.json`, SHA-256 verified) and
+materializes the matching host-architecture `workspace_status` and `publish`
+binaries at `bazel-bin/third_party/workspace-tools/`.
+
+Bootstrap the workspace status tool once after checkout (it is a generated
+Bazel output, not checked in):
+
+```bash
+bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status
+```
+
+Default builds emit placeholder provenance (`GIT_TAG=v0.0.0` and a 40-zero
+commit) in `BUILD-INFO.txt` (`//:stackctl_build_info`). A stamped release build
+requires:
+
+- a clean working tree with the final release commit on branch `main`;
+- exactly one annotated `vX.Y.Z` tag at `HEAD` (`git tag -a vX.Y.Z -m ...`);
+- that tag and `main` pushed to every configured remote before building.
+
+Build with the strict release configuration (it runs the preflight and refuses
+any tree that does not satisfy these requirements):
+
+```bash
+bazel build --config=release //:stackctl //:stackctl_build_info
+```
+
+`bazel-bin/BUILD-INFO.txt` then records the validated `GIT_TAG` and
+`GIT_COMMIT`. The strict preflight rules are unchanged from `workspace-tools`;
+do not fake a tag or bypass the preflight. `VERSION` remains the single source
+of truth for `stackctl --version`.
+
+### Release archives (v0.4.0)
+
+Release archives are built by `//:release_tars`; each contains only the single
+`stackctl` binary flat at the archive root (mode `0755`):
+
+- `//:stackctl_linux_amd64` → `stackctl-linux-amd64.tar.gz`
+- `//:stackctl_linux_arm64` → `stackctl-linux-arm64.tar.gz`
+
+Build the archives with the strict release configuration (the clean tagged
+`main` requirements above apply):
+
+```bash
+bazel build --config=release //:release_tars
+```
+
+Then copy the versioned archives to `~/Downloads` and print their SHA-256
+hashes:
+
+```bash
+bazel run --config=release //:publish
+```
+
+`//:publish` wraps the pinned workspace-tools `publish` tool. It writes
+`$HOME/Downloads/stackctl-linux-amd64-vX.Y.Z.tar.gz` and
+`$HOME/Downloads/stackctl-linux-arm64-vX.Y.Z.tar.gz` and prints one
+`<sha256>  <path>` line per archive. This release is v0.4.0.
+
 ## Quick start
 
 ```bash
@@ -228,6 +289,22 @@ Validation is fail-closed at startup, before any AWS call:
 | `BAZEL_RELEASE_CONFIG` | no | Comma-separated Bazel config names; default `release`. Invalid values fail load. |
 | `ENABLE_CI_USER` | yes | `true`/`false`. When true, provision creates the CI reader user `<project>-ci`. |
 | `TEMPLATE_OVERRIDE` | no | Path to a local CFN template replacing the canonical one. |
+| `PROJECT_KIND` | no | `instance` (default) or `site`. Selects the validation branch. |
+| `DOMAIN_NAMES` | site | Comma list of custom domain names served by the site. |
+| `CERTIFICATE_ARN` | site | ACM certificate ARN for the site's domain names. |
+| `DEPLOY_PLUGIN` | site | Bazel label of the plugin that deploys the site. |
+
+`PROJECT_KIND=site` configures a static-site deployment instead of an EC2 instance. It
+requires non-empty `PROJECT`, `REGION`, `DOMAIN_NAMES`, `CERTIFICATE_ARN`, `RELEASE_TARGETS`
+and `DEPLOY_PLUGIN`, and keeps the `BAZEL_COMMAND` and `BAZEL_RELEASE_CONFIG` defaults. EC2,
+AMI, SSH and DDNS keys are refused in site mode: `ARCH`, `AMI_POLICY`, `AMI_ID_*`, `AMI_SSM_*`,
+`INSTANCE_TYPES_*`, `ROOT_VOLUME_SIZE`, `ROOT_VOLUME_TYPE`, `KEY_NAME`, `SSH_IDENTITY`,
+`SSH_USER`, `SSH_PORT`, `OPERATOR_CIDR`, `INGRESS_TCP`, `INGRESS_UDP`, `DDNS_HOST`,
+`DDNS_DOMAIN`, `DDNS_ONBOX`, `SPOT_DEFAULT`, `ENABLE_SPOT_ALERTS`, `SPOT_ALERT_EMAIL`,
+`ENABLE_IMAGE_BUILDER`, `IMAGE_BUILDER_PARENT_IMAGE`, `ENABLE_CI_USER`, `BUCKET_MODULES`,
+`SETUP_ENTRYPOINT`, `SERVICE_UNIT`, `LOG_SOURCE_SPEC`, `PERMISSIONS_BOUNDARY_ARN` and
+`IP_ECHO_URL`. `PROJECT` still matches `^[a-z][a-z0-9]+$` (lowercase ASCII letters and digits
+only, no dots, hyphens or uppercase) with the same per-region length bound.
 
 Because `stackctl`'s lifecycle is SSH-only, `launch`, `start` and `stop` fail closed (exit 1)
 when `OPERATOR_CIDR` is empty.
@@ -889,7 +966,7 @@ core/
   dns/          c-ares queries to authoritative nameservers
   cli/          cli_ctx, shared output/confirm helpers, verb implementations
   main.c        thin entry point
-deploy/         canonical CFN templates + structural template checker
+deploy/         canonical CFN templates + structural template checker (operator/infra/site-operator/site-infra modes)
 tests/          integration, contract and link-seam tests
 third_party/    vendored dependency BUILD overlays + libaws pin/extension
 tools/          hermetic lint drivers, Markdown/YAML checkers, Bazel platforms

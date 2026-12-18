@@ -71,6 +71,21 @@ typedef enum cli_exit_code {
  */
 int cli_rc_to_exit(int rc);
 
+/*
+ * Non-zero when `cfg` declares PROJECT_KIND=site. A NULL config or an unset
+ * PROJECT_KIND is instance mode (the documented default).
+ */
+int cli_project_is_site(const stackctl_config *cfg);
+
+/*
+ * Refuse an instance-only verb for a PROJECT_KIND=site config. Returns
+ * CLI_EXIT_OK for instance configs; for site configs prints an actionable
+ * diagnostic naming the verb and the project kind (plus `hint`) and returns
+ * CLI_EXIT_USAGE. Never touches AWS or the state store.
+ */
+int cli_reject_verb_for_site(const stackctl_config *cfg, const char *verb,
+                             const char *hint);
+
 /* ------------------------------------------------------------------------- */
 /* Option parsing                                                            */
 /* ------------------------------------------------------------------------- */

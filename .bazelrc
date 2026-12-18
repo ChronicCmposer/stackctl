@@ -8,3 +8,13 @@
 # Each C/C++ target gets its own Cppcheck action, so checks run in parallel and
 # are cached individually.
 build:lint-c --aspects=//tools/lint:cppcheck_aspect.bzl%cppcheck_aspect --output_groups=+lint
+
+# Build provenance: emit STABLE_GIT_TAG / STABLE_GIT_COMMIT through the pinned
+# workspace-tools binary. Default builds are unstamped (placeholder tag/commit);
+# `bazel build --config=release ...` runs the strict preflight (clean tree,
+# branch main, annotated vX.Y.Z tag at HEAD, all remotes synced) and stamps the
+# validated annotated tag and commit.
+# Bootstrap (once, after checkout; no Rust and no vendored Git frontend needed):
+#   bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status
+build --workspace_status_command=./bazel-bin/third_party/workspace-tools/workspace_status
+build:release --workspace_status_command="./bazel-bin/third_party/workspace-tools/workspace_status --stamped --branch main"

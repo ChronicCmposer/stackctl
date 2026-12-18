@@ -44,6 +44,10 @@ extern "C" {
 
 #define INST_PROJECT_MAX 128
 #define INST_REGION_MAX 64
+#define INST_KIND_MAX 16
+#define INST_DOMAIN_NAMES_MAX 1024
+#define INST_CERT_ARN_MAX 512
+#define INST_DEPLOY_PLUGIN_MAX 256
 #define INST_ARCH_MAX 16
 #define INST_AMI_ID_MAX 64
 #define INST_SSM_PARAM_MAX 512
@@ -72,6 +76,10 @@ extern "C" {
 typedef struct instance_config {
     char project[INST_PROJECT_MAX];
     char region[INST_REGION_MAX];
+    char project_kind[INST_KIND_MAX]; /* "instance" | "site" */
+    char domain_names[INST_DOMAIN_NAMES_MAX];
+    char certificate_arn[INST_CERT_ARN_MAX];
+    char deploy_plugin[INST_DEPLOY_PLUGIN_MAX];
     char arch[INST_ARCH_MAX]; /* "amd64" | "arm64" | "both" */
     int spot_default;
     char ami_policy[INST_ARCH_MAX]; /* "pinned" | "ssm" | "baked" */

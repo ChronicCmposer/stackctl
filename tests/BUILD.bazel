@@ -8,6 +8,7 @@ test_suite(
     tests = [
         "//tests/cli:binary_verb_test",
         "//tests/cli:cli_contract_test",
+        "//tests/cli:site_guards_test",
         "//tests/contract:contract_test",
         "//tests/contract:network_seam_test",
         "//tests/e2e:lifecycle_test",

@@ -1,0 +1,24 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_binary(
+    name = "build_info_writer",
+    srcs = ["build_info_writer.c"],
+    copts = [
+        "-std=gnu23",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    features = ["-supports_dynamic_linker"],
+    linkstatic = True,
+)
+
+sh_test(
+    name = "build_info_test",
+    srcs = ["build_info_test.sh"],
+    args = ["$(rootpath :build_info_writer)"],
+    data = [":build_info_writer"],
+)

@@ -948,6 +948,10 @@ int provision_ensure_keys(const provision_env *env, const provision_ops *ops,
     if (rc != 0) {
         return rc;
     }
+    /* Site projects have no CI user; skip the CI key lifecycle entirely. */
+    if (cli_project_is_site(env->cfg)) {
+        return 0;
+    }
     snprintf(ci_user, sizeof(ci_user), "%s-ci", project);
     snprintf(ci_profile, sizeof(ci_profile), "%s-ci", project);
     return ensure_user_key(env, ops, ud, admin_aws, project, ci_user, ci_profile,
@@ -971,6 +975,41 @@ static void add_param(libaws_cfn_parameter *params, size_t *count, const char *k
     (*count)++;
 }
 
+/*
+ * Derive the site operator stack's bucket parameters from DOMAIN_NAMES:
+ * the first (trimmed) domain is the live bucket and `<first>-video` is the
+ * video staging bucket. Returns EINVAL when the first entry is empty.
+ */
+static int site_bucket_names(const stackctl_config *cfg, char *live,
+                             size_t live_cap, char *video, size_t video_cap) {
+    const char *domains = config_get(cfg, "DOMAIN_NAMES");
+    const char *start;
+    const char *comma;
+    size_t len;
+
+    if (domains == NULL) {
+        return EINVAL;
+    }
+    start = domains;
+    while (*start == ' ' || *start == '\t') {
+        start++;
+    }
+    comma = strchr(start, ',');
+    len = comma != NULL ? (size_t)(comma - start) : strlen(start);
+    while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t')) {
+        len--;
+    }
+    if (len == 0 || len >= live_cap) {
+        return EINVAL;
+    }
+    memcpy(live, start, len);
+    live[len] = '\0';
+    if (snprintf(video, video_cap, "%s-video", live) >= (int)video_cap) {
+        return ENAMETOOLONG;
+    }
+    return 0;
+}
+
 int provision_run(const provision_env *env) {
     const provision_ops *ops;
     void *ud;
@@ -988,6 +1027,9 @@ int provision_run(const provision_env *env) {
     libaws_cfn_change_set_type type = LIBAWS_CFN_CHANGE_SET_TYPE_CREATE;
     int prior_review = 0;
     int ci_was_enabled = 0;
+    int site = 0;
+    char site_bucket[256] = {0};
+    char video_bucket[256] = {0};
     operator_union union_cfg;
     libaws_cfn_parameter params[8] = {0};
     size_t param_count = 0;
@@ -1014,6 +1056,23 @@ int provision_run(const provision_env *env) {
         ud = NULL;
     }
 
+    site = cli_project_is_site(env->cfg);
+    if (site && (env->rotate_ci != 0 || env->delete_ci_user != 0)) {
+        fprintf(env->err,
+                "stackctl: --rotate-ci and --delete-ci-user do not apply to "
+                "PROJECT_KIND=site (site projects have no CI user)\n");
+        return CLI_EXIT_USAGE;
+    }
+    if (site) {
+        if (site_bucket_names(env->cfg, site_bucket, sizeof(site_bucket),
+                              video_bucket, sizeof(video_bucket)) != 0) {
+            fprintf(env->err,
+                    "stackctl: cannot derive SiteBucketName/VideoBucketName "
+                    "from DOMAIN_NAMES\n");
+            return CLI_EXIT_USAGE;
+        }
+    }
+
     project = config_project(env->cfg);
     region = config_region(env->cfg);
     snprintf(stack, sizeof(stack), "%s-operator", project);
@@ -1034,6 +1093,7 @@ int provision_run(const provision_env *env) {
      * template, so there is no operator override path to resolve.
      */
     if (ops->read_template_path != NULL) {
+        tc_mode mode = site ? TC_MODE_SITE_OPERATOR : TC_MODE_OPERATOR;
         int written = snprintf(template_path, sizeof(template_path),
                                "%s/deploy/stackctl-operator.yaml", repo_root);
 
@@ -1050,7 +1110,7 @@ int provision_run(const provision_env *env) {
             return CLI_EXIT_USAGE;
         }
         rc = tc_check_buffer(template_path, template_body,
-                             strlen(template_body), TC_MODE_OPERATOR);
+                             strlen(template_body), mode);
         if (rc != 0) {
             fprintf(env->err,
                     "stackctl: template %s violates the §6.3 contract\n",
@@ -1091,7 +1151,7 @@ int provision_run(const provision_env *env) {
                             local_key[0] == '\0';
                 free(local_key);
             }
-            if (may_write == 0 && union_cfg.has_ci != 0) {
+            if (may_write == 0 && !site && union_cfg.has_ci != 0) {
                 char ci_profile[256];
                 char *ci_key = NULL;
                 int read_rc;
@@ -1193,7 +1253,7 @@ int provision_run(const provision_env *env) {
      * ENABLE_CI_USER deletes that user and invalidates its access keys, so the
      * true->false transition is refused unless --delete-ci-user is given.
      */
-    if (stacks.count > 0) {
+    if (!site && stacks.count > 0) {
         const char *ci_output =
             libaws_cfn_stack_output(&stacks.items[0], "CiUserName");
 
@@ -1208,7 +1268,7 @@ int provision_run(const provision_env *env) {
      * the CI user and its access keys. Refuse before any change-set execution
      * unless the operator opted in with --delete-ci-user.
      */
-    if (ci_was_enabled != 0 && union_cfg.has_ci == 0 &&
+    if (!site && ci_was_enabled != 0 && union_cfg.has_ci == 0 &&
         env->delete_ci_user == 0) {
         fprintf(env->err,
                 "stackctl: refusing to disable the CI user: this deletes "
@@ -1219,21 +1279,28 @@ int provision_run(const provision_env *env) {
     }
 
     add_param(params, &param_count, "ProjectName", project);
-    add_param(params, &param_count, "InstanceTypeAllowlist",
-              union_cfg.types_amd64[0] != '\0' ? union_cfg.types_amd64
-                                               : union_cfg.types_arm64);
-    add_param(params, &param_count, "EnableImageBuilder",
-              union_cfg.image_builder != 0 ? "true" : "false");
-    add_param(params, &param_count, "EnableCiUser",
-              union_cfg.has_ci != 0 ? "true" : "false");
-    /* F6: same membership test the infra stack uses (deploy.c). */
-    add_param(params, &param_count, "CertBucketEnabled",
-              strstr(union_cfg.buckets, "cert") != NULL ? "true" : "false");
-    {
-        const char *boundary = config_get(env->cfg, "PERMISSIONS_BOUNDARY_ARN");
+    if (site) {
+        add_param(params, &param_count, "SiteBucketName", site_bucket);
+        add_param(params, &param_count, "VideoBucketName", video_bucket);
+    } else {
+        add_param(params, &param_count, "InstanceTypeAllowlist",
+                  union_cfg.types_amd64[0] != '\0' ? union_cfg.types_amd64
+                                                   : union_cfg.types_arm64);
+        add_param(params, &param_count, "EnableImageBuilder",
+                  union_cfg.image_builder != 0 ? "true" : "false");
+        add_param(params, &param_count, "EnableCiUser",
+                  union_cfg.has_ci != 0 ? "true" : "false");
+        /* F6: same membership test the infra stack uses (deploy.c). */
+        add_param(params, &param_count, "CertBucketEnabled",
+                  strstr(union_cfg.buckets, "cert") != NULL ? "true" : "false");
+        {
+            const char *boundary =
+                config_get(env->cfg, "PERMISSIONS_BOUNDARY_ARN");
 
-        if (boundary != NULL) {
-            add_param(params, &param_count, "PermissionsBoundaryArn", boundary);
+            if (boundary != NULL) {
+                add_param(params, &param_count, "PermissionsBoundaryArn",
+                          boundary);
+            }
         }
     }
 
@@ -1317,7 +1384,7 @@ int provision_run(const provision_env *env) {
     }
 
     /* F5: warn on the one-way true->false CI-user transition. */
-    if (ci_was_enabled != 0 && union_cfg.has_ci == 0) {
+    if (!site && ci_was_enabled != 0 && union_cfg.has_ci == 0) {
         fprintf(env->err,
                 "stackctl: warning: ENABLE_CI_USER is false; this change "
                 "deletes CiUser and invalidates its access keys\n");

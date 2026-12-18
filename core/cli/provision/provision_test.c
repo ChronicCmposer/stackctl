@@ -662,6 +662,35 @@ static void fixture_init(fixture *fx) {
     write_text(path, base_env);
 }
 
+static const char *site_env =
+    "PROJECT=demo\n"
+    "REGION=us-east-1\n"
+    "PROJECT_KIND=site\n"
+    "DOMAIN_NAMES=cboyle.dev,www.cboyle.dev\n"
+    "CERTIFICATE_ARN=arn:aws:acm:us-east-1:123456789012:certificate/"
+    "01234567-89ab-cdef-0123-456789abcdef\n"
+    "RELEASE_TARGETS=//site:dist\n"
+    "DEPLOY_PLUGIN=//tools:deploy-site\n";
+
+static void fixture_init_site(fixture *fx) {
+    char template[] = "/tmp/stackctl-provision-site-XXXXXX";
+    char *root = mkdtemp(template);
+    char path[PATH_MAX];
+
+    memset(fx, 0, sizeof(*fx));
+    if (root == NULL) {
+        perror("mkdtemp");
+        exit(1);
+    }
+    snprintf(fx->root, sizeof(fx->root), "%s", root);
+    snprintf(fx->config_dir, sizeof(fx->config_dir), "%s/deploy/aws", fx->root);
+    mkdir_p(fx->config_dir);
+    snprintf(path, sizeof(path), "%s/MODULE.bazel", fx->root);
+    write_text(path, "");
+    snprintf(path, sizeof(path), "%s/.env", fx->config_dir);
+    write_text(path, site_env);
+}
+
 /*
  * Rewrite the fixture `.env` with one literal substitution applied to the
  * shared base environment, so a single key can be changed per case.
@@ -755,6 +784,17 @@ static void fixture_install_operator(fixture *fx) {
 
     if (text == NULL) {
         fprintf(stderr, "cannot load the canonical operator template\n");
+        exit(1);
+    }
+    fixture_write_operator(fx, text);
+    free(text);
+}
+
+static void fixture_install_site_operator(fixture *fx) {
+    char *text = read_runfile("deploy/stackctl-site-operator.yaml");
+
+    if (text == NULL) {
+        fprintf(stderr, "cannot load the canonical site operator template\n");
         exit(1);
     }
     fixture_write_operator(fx, text);
@@ -2241,6 +2281,102 @@ static void test_read_failure_is_usage(void) {
     config_free(cfg);
 }
 
+/* ------------------------------------------------------------------------- */
+/* PROJECT_KIND=site                                                         */
+/* ------------------------------------------------------------------------- */
+
+static void test_site_provision_params_and_keys(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    provision_env env;
+
+    fixture_init_site(&fx);
+    fixture_install_site_operator(&fx);
+    cfg = load_config(&fx);
+    CHECK(cfg != NULL, "site config loads");
+    if (cfg == NULL) {
+        return;
+    }
+    f.read_templates = 1;
+    f.stack_present = 0;
+    f.change_count = 1;
+    env = make_env(&f, cfg, &fx);
+    CHECK(provision_run(&env) == CLI_EXIT_OK, "site provision succeeds");
+    CHECK(strcmp(f.last_stack, "demo-operator") == 0,
+          "site operator stack name");
+    CHECK(f.last_param_count == 3, "site operator passes three parameters");
+    CHECK(captured_param(&f, "ProjectName") != NULL &&
+              strcmp(captured_param(&f, "ProjectName"), "demo") == 0,
+          "ProjectName parameter");
+    CHECK(captured_param(&f, "SiteBucketName") != NULL &&
+              strcmp(captured_param(&f, "SiteBucketName"), "cboyle.dev") == 0,
+          "SiteBucketName is the first domain");
+    CHECK(captured_param(&f, "VideoBucketName") != NULL &&
+              strcmp(captured_param(&f, "VideoBucketName"),
+                     "cboyle.dev-video") == 0,
+          "VideoBucketName is <first>-video");
+    CHECK(captured_param(&f, "InstanceTypeAllowlist") == NULL,
+          "no instance allowlist parameter in site mode");
+    CHECK(captured_param(&f, "EnableImageBuilder") == NULL,
+          "no Image Builder parameter in site mode");
+    CHECK(captured_param(&f, "EnableCiUser") == NULL,
+          "no CI-user parameter in site mode");
+    CHECK(f.create_count == 1, "only the operator key is minted");
+    CHECK(f.write_count == 1, "only the [project] profile is written");
+    CHECK(trace_index(&f, TRACE_TEMPLATE) < trace_index(&f, TRACE_AWS_INIT),
+          "site template gate runs before any AWS call");
+    config_free(cfg);
+}
+
+static void test_site_provision_rejects_instance_template(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    provision_env env;
+
+    fixture_init_site(&fx);
+    fixture_install_operator(&fx);
+    cfg = load_config(&fx);
+    CHECK(cfg != NULL, "site config loads");
+    if (cfg == NULL) {
+        return;
+    }
+    f.read_templates = 1;
+    f.stack_present = 0;
+    f.change_count = 1;
+    env = make_env(&f, cfg, &fx);
+    CHECK(provision_run(&env) == CLI_EXIT_USAGE,
+          "site provision validates with TC_MODE_SITE_OPERATOR");
+    CHECK(trace_index(&f, TRACE_AWS_INIT) < 0, "no AWS call on gate failure");
+    CHECK(f.executed == 0, "nothing executed on gate failure");
+    config_free(cfg);
+}
+
+static void test_site_provision_rejects_ci_flags(void) {
+    fixture fx;
+    fake f = {0};
+    stackctl_config *cfg;
+    provision_env env;
+
+    fixture_init_site(&fx);
+    fixture_install_site_operator(&fx);
+    cfg = load_config(&fx);
+    CHECK(cfg != NULL, "site config loads");
+    if (cfg == NULL) {
+        return;
+    }
+    f.read_templates = 1;
+    f.stack_present = 0;
+    f.change_count = 1;
+    env = make_env(&f, cfg, &fx);
+    env.rotate_ci = 1;
+    CHECK(provision_run(&env) == CLI_EXIT_USAGE,
+          "--rotate-ci is refused for site projects");
+    CHECK(trace_index(&f, TRACE_AWS_INIT) < 0, "no AWS call for CI flag");
+    config_free(cfg);
+}
+
 int main(void) {
     test_prod_aws_init_installs_abort_hook();
     test_null_context();
@@ -2290,6 +2426,9 @@ int main(void) {
     test_operator_template_gate_accepts_canonical();
     test_operator_template_gate_rejects_tampered();
     test_region_variant_derived_from_config();
+    test_site_provision_params_and_keys();
+    test_site_provision_rejects_instance_template();
+    test_site_provision_rejects_ci_flags();
 
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

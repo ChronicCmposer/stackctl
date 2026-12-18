@@ -820,6 +820,12 @@ int cli_cmd_refresh_ami(cli_ctx *ctx) {
     if (ctx == NULL) {
         return cli_fail(NULL, CLI_EXIT_USAGE, "refresh-ami: no context");
     }
+    rc = cli_reject_verb_for_site(
+        cli_ctx_config(ctx), "refresh-ami",
+        "site projects have no AMI to refresh");
+    if (rc != CLI_EXIT_OK) {
+        return rc;
+    }
     rc = cli_ctx_parse_args(ctx, specs, 0, &args);
     if (rc != 0) {
         return cli_fail(ctx, CLI_EXIT_USAGE, "refresh-ami: invalid arguments");

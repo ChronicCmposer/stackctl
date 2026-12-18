@@ -71,7 +71,7 @@ static int fake_describe_stacks(libaws_cfn_client *client, const char *region,
     out->items[0].status = LIBAWS_CFN_STACK_STATUS_CREATE_COMPLETE;
     out->items[0].tags = calloc(2, sizeof(libaws_cfn_tag));
     out->items[0].parameters = calloc(4, sizeof(libaws_cfn_parameter));
-    out->items[0].outputs = calloc(1, sizeof(libaws_cfn_output));
+    out->items[0].outputs = calloc(3, sizeof(libaws_cfn_output));
     if (out->items[0].tags == NULL || out->items[0].parameters == NULL ||
         out->items[0].outputs == NULL) {
         return ENOMEM;
@@ -106,12 +106,22 @@ static int fake_describe_stacks(libaws_cfn_client *client, const char *region,
     snprintf(out->items[0].parameters[3].value,
              sizeof out->items[0].parameters[3].value, "%s",
              "ami-stack-arm");
-    out->items[0].output_count = 1;
+    out->items[0].output_count = 3;
     snprintf(out->items[0].outputs[0].key,
              sizeof out->items[0].outputs[0].key, "%s", "ArtifactBucketName");
     snprintf(out->items[0].outputs[0].value,
              sizeof out->items[0].outputs[0].value, "%s",
              "demo-artifacts-123-us-east-1");
+    snprintf(out->items[0].outputs[1].key,
+             sizeof out->items[0].outputs[1].key, "%s", "DistributionId");
+    snprintf(out->items[0].outputs[1].value,
+             sizeof out->items[0].outputs[1].value, "%s", "E1234567890ABC");
+    snprintf(out->items[0].outputs[2].key,
+             sizeof out->items[0].outputs[2].key, "%s",
+             "DistributionDomainName");
+    snprintf(out->items[0].outputs[2].value,
+             sizeof out->items[0].outputs[2].value, "%s",
+             "d111111abcdef8.cloudfront.net");
     return 0;
 }
 
@@ -1242,6 +1252,91 @@ static void test_missing_keyscan_is_exit1(void) {
     free_runtime(&rt);
 }
 
+static void make_site_runtime(instance_runtime *rt, instance_services *svc,
+                              int json) {
+    make_runtime(rt, svc, json);
+    snprintf(rt->cfg.project_kind, sizeof rt->cfg.project_kind, "%s", "site");
+    snprintf(rt->cfg.domain_names, sizeof rt->cfg.domain_names, "%s",
+             "cboyle.dev,www.cboyle.dev");
+}
+
+static void test_site_status_json(void) {
+    instance_runtime rt;
+    instance_services svc;
+    status_options opts = {0};
+    int rc;
+
+    reset_all();
+    make_site_runtime(&rt, &svc, 1);
+    stack_present = 1;
+    describe_fail = 1; /* EC2 must not be queried in site mode */
+
+    rc = status_execute(&rt, &opts);
+    slurp(&rt);
+
+    CHECK(rc == CLI_EXIT_OK, "site status exits 0");
+    CHECK(has("\"project_kind\": \"site\""), "site kind reported");
+    CHECK(has("\"distribution_id\": \"E1234567890ABC\""),
+          "DistributionId reported");
+    CHECK(has("\"distribution_domain_name\": "
+              "\"d111111abcdef8.cloudfront.net\""),
+          "DistributionDomainName reported");
+    CHECK(has("\"aliases\""), "aliases array present");
+    CHECK(has("\"cboyle.dev\"") && has("\"www.cboyle.dev\""),
+          "aliases recorded");
+    CHECK(has("\"site_url\": \"https://cboyle.dev\""), "site URL reported");
+    CHECK(!has("\"instances\""), "no instance section");
+    CHECK(!has("\"ddns\""), "no DDNS section");
+    CHECK(!has("\"bindings\""), "no bindings section");
+    free_runtime(&rt);
+}
+
+static void test_site_status_text(void) {
+    instance_runtime rt;
+    instance_services svc;
+    status_options opts = {0};
+    int rc;
+
+    reset_all();
+    make_site_runtime(&rt, &svc, 0);
+    stack_present = 1;
+    describe_fail = 1;
+
+    rc = status_execute(&rt, &opts);
+    slurp(&rt);
+
+    CHECK(rc == CLI_EXIT_OK, "site text status exits 0");
+    CHECK(has("stack: demo-infra CREATE_COMPLETE"), "stack status reported");
+    CHECK(has("distribution-id: E1234567890ABC"), "DistributionId reported");
+    CHECK(has("distribution-domain: d111111abcdef8.cloudfront.net"),
+          "DistributionDomainName reported");
+    CHECK(has("aliases: cboyle.dev,www.cboyle.dev"), "aliases reported");
+    CHECK(has("site-url: https://cboyle.dev"), "site URL reported");
+    CHECK(!has("instance:"), "no instance section");
+    CHECK(!has("ddns:"), "no DDNS section");
+    free_runtime(&rt);
+}
+
+static void test_site_status_not_deployed(void) {
+    instance_runtime rt;
+    instance_services svc;
+    status_options opts = {0};
+    int rc;
+
+    reset_all();
+    make_site_runtime(&rt, &svc, 0);
+    stack_present = 0;
+    describe_fail = 1;
+
+    rc = status_execute(&rt, &opts);
+    slurp(&rt);
+
+    CHECK(rc == CLI_EXIT_OK, "never-deployed site status exits 0");
+    CHECK(has("stack: (not deployed)"), "absent stack reported");
+    CHECK(has("site-url: https://cboyle.dev"), "site URL still reported");
+    free_runtime(&rt);
+}
+
 int main(void) {
     setup_fake_path();
 
@@ -1275,6 +1370,9 @@ int main(void) {
     test_directory_identity_is_exit1();
     test_missing_ssh_is_exit1();
     test_missing_keyscan_is_exit1();
+    test_site_status_json();
+    test_site_status_text();
+    test_site_status_not_deployed();
 
     cleanup_fake_path();
     if (failures != 0) {

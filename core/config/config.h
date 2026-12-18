@@ -69,7 +69,8 @@ void config_free(stackctl_config *cfg);
 /*
  * Typed getters. config_get() returns the configured value or NULL when the
  * key is unset; optional keys with documented defaults return their default
- * (ROOT_VOLUME_TYPE=gp3, SSH_USER=ec2-user, ENABLE_SPOT_ALERTS=false,
+ * (PROJECT_KIND=instance, ROOT_VOLUME_TYPE=gp3, SSH_USER=ec2-user,
+ * ENABLE_SPOT_ALERTS=false,
  * DDNS_ONBOX=false, IP_ECHO_URL=https://checkip.amazonaws.com,
  * BAZEL_COMMAND=bazel, BAZEL_RELEASE_CONFIG=release,
  * SETUP_ENTRYPOINT=deploy.sh, SSH_PORT=22). REGION, PROJECT and ARCH return

@@ -70,6 +70,8 @@ typedef struct status_report {
     int release_is_latest; /* 1 latest, 0 behind, -1 unknown/not applicable */
 } status_report;
 
+static int runtime_is_site(const instance_runtime *rt);
+
 static void add_warning(status_report *report, const char *fmt, ...) {
     va_list args;
 
@@ -963,20 +965,25 @@ static void check_multi_writer(instance_runtime *rt,
 static void check_prerequisites(instance_runtime *rt,
                                 const status_options *opts,
                                 status_report *report, int *fatal) {
-    *fatal = 0;
-    if (rt->cfg.key_name[0] == '\0') {
-        instance_fail(rt, CLI_EXIT_USAGE, "missing KEY_NAME in config");
-        *fatal = 1;
-        return;
-    }
-    {
-        char reason[256];
+    int site = runtime_is_site(rt);
 
-        if (instance_ssh_prerequisites(&rt->cfg, instance_tool_available, 1, 1,
-                                       reason, sizeof reason) != 0) {
-            instance_fail(rt, CLI_EXIT_USAGE, "%s", reason);
+    *fatal = 0;
+    if (!site) {
+        if (rt->cfg.key_name[0] == '\0') {
+            instance_fail(rt, CLI_EXIT_USAGE, "missing KEY_NAME in config");
             *fatal = 1;
             return;
+        }
+        {
+            char reason[256];
+
+            if (instance_ssh_prerequisites(&rt->cfg, instance_tool_available,
+                                           1, 1, reason,
+                                           sizeof reason) != 0) {
+                instance_fail(rt, CLI_EXIT_USAGE, "%s", reason);
+                *fatal = 1;
+                return;
+            }
         }
     }
     if (opts->bazel_command != NULL && opts->bazel_command[0] != '\0') {
@@ -1016,11 +1023,248 @@ static void check_prerequisites(instance_runtime *rt,
             return;
         }
     }
-    if (rt->cfg.operator_cidr[0] == '\0') {
+    if (!site && rt->cfg.operator_cidr[0] == '\0') {
         add_warning(report,
                     "OPERATOR_CIDR is empty; SSH is impossible (set it and "
                     "redeploy)");
     }
+}
+
+static int runtime_is_site(const instance_runtime *rt) {
+    return rt != NULL && strcmp(rt->cfg.project_kind, "site") == 0;
+}
+
+/* First trimmed entry of DOMAIN_NAMES; writes an empty string when unset. */
+static void site_first_domain(const char *domains, char *out, size_t cap) {
+    const char *start = domains != NULL ? domains : "";
+    const char *comma;
+    size_t len;
+
+    while (*start == ' ' || *start == '\t') {
+        start++;
+    }
+    comma = strchr(start, ',');
+    len = comma != NULL ? (size_t)(comma - start) : strlen(start);
+    while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t')) {
+        len--;
+    }
+    if (len >= cap) {
+        len = cap - 1;
+    }
+    memcpy(out, start, len);
+    out[len] = '\0';
+}
+
+/* Render DOMAIN_NAMES as a trimmed comma-separated list. */
+static void site_normalize_aliases(const char *domains, char *out, size_t cap) {
+    const char *cursor = domains != NULL ? domains : "";
+    size_t used = 0;
+
+    out[0] = '\0';
+    while (*cursor != '\0') {
+        const char *comma = strchr(cursor, ',');
+        const char *end = comma != NULL ? comma : cursor + strlen(cursor);
+
+        while (cursor < end && (*cursor == ' ' || *cursor == '\t')) {
+            cursor++;
+        }
+        while (end > cursor &&
+               (end[-1] == ' ' || end[-1] == '\t')) {
+            end--;
+        }
+        if (end > cursor) {
+            size_t len = (size_t)(end - cursor);
+
+            if (used > 0 && used + 1 < cap) {
+                out[used++] = ',';
+            }
+            if (used + len >= cap) {
+                len = cap > used ? cap - used - 1 : 0;
+            }
+            memcpy(out + used, cursor, len);
+            used += len;
+            out[used] = '\0';
+        }
+        if (comma == NULL) {
+            break;
+        }
+        cursor = comma + 1;
+    }
+}
+
+static void site_text_report(instance_runtime *rt,
+                             const libaws_cfn_stack *stack,
+                             const status_report *report) {
+    const char *dist_id =
+        stack != NULL ? libaws_cfn_stack_output(stack, "DistributionId")
+                      : NULL;
+    const char *dist_domain =
+        stack != NULL
+            ? libaws_cfn_stack_output(stack, "DistributionDomainName")
+            : NULL;
+    char first[INST_DOMAIN_NAMES_MAX];
+    char aliases[INST_DOMAIN_NAMES_MAX];
+    char url[INST_DOMAIN_NAMES_MAX + 16];
+
+    site_first_domain(rt->cfg.domain_names, first, sizeof first);
+    site_normalize_aliases(rt->cfg.domain_names, aliases, sizeof aliases);
+    snprintf(url, sizeof url, "https://%s", first);
+
+    instance_out(rt, "project: %s  region: %s  version: %s\n",
+                 rt->cfg.project, rt->cfg.region,
+                 report->version[0] != '\0' ? report->version : "unknown");
+    if (report->bazel_checked) {
+        instance_out(rt, "bazel: %s %s\n", report->bazel_command,
+                     report->bazel_found ? "(found)" : "(missing)");
+    }
+    if (report->repo_resolved) {
+        instance_out(rt, "repo-root: %s\n", report->repo_root);
+    }
+    if (stack != NULL) {
+        instance_out(rt, "stack: %s %s\n", stack->stack_name,
+                     libaws_cfn_stack_status_string(stack->status));
+        for (size_t i = 0; i < stack->parameter_count; i++) {
+            instance_out(rt, "stack-parameter: %s=%s\n",
+                         stack->parameters[i].key,
+                         stack->parameters[i].value);
+        }
+        for (size_t i = 0; i < stack->tag_count; i++) {
+            instance_out(rt, "stack-tag: %s=%s\n", stack->tags[i].key,
+                         stack->tags[i].value);
+        }
+        instance_out(rt, "release: %s\n",
+                     libaws_cfn_stack_tag(stack, "stackctl:release-tag") != NULL
+                         ? libaws_cfn_stack_tag(stack, "stackctl:release-tag")
+                         : "(none)");
+    } else {
+        instance_out(rt, "stack: (not deployed)\n");
+    }
+    instance_out(rt, "distribution-id: %s\n",
+                 dist_id != NULL && dist_id[0] != '\0' ? dist_id : "(none)");
+    instance_out(rt, "distribution-domain: %s\n",
+                 dist_domain != NULL && dist_domain[0] != '\0'
+                     ? dist_domain
+                     : "(none)");
+    instance_out(rt, "aliases: %s\n", aliases);
+    instance_out(rt, "site-url: %s\n", url);
+    for (size_t i = 0; i < report->warning_count; i++) {
+        instance_warn(rt, "%s", report->warnings[i]);
+    }
+}
+
+static void site_json_report(instance_runtime *rt,
+                             const libaws_cfn_stack *stack,
+                             const status_report *report) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root;
+    const char *dist_id =
+        stack != NULL ? libaws_cfn_stack_output(stack, "DistributionId")
+                      : NULL;
+    const char *dist_domain =
+        stack != NULL
+            ? libaws_cfn_stack_output(stack, "DistributionDomainName")
+            : NULL;
+    char first[INST_DOMAIN_NAMES_MAX];
+    char url[INST_DOMAIN_NAMES_MAX + 16];
+
+    if (doc == NULL) {
+        return;
+    }
+    site_first_domain(rt->cfg.domain_names, first, sizeof first);
+    snprintf(url, sizeof url, "https://%s", first);
+    root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_uint(doc, root, "schema_version", 1);
+    yyjson_mut_obj_add_str(doc, root, "verb", "status");
+    yyjson_mut_obj_add_str(doc, root, "project", rt->cfg.project);
+    yyjson_mut_obj_add_str(doc, root, "region", rt->cfg.region);
+    yyjson_mut_obj_add_str(doc, root, "project_kind", "site");
+    yyjson_mut_obj_add_str(doc, root, "version",
+                           report->version[0] != '\0' ? report->version
+                                                      : "unknown");
+    {
+        yyjson_mut_val *bazel = yyjson_mut_obj(doc);
+
+        yyjson_mut_obj_add_str(doc, bazel, "command",
+                               report->bazel_command);
+        yyjson_mut_obj_add_bool(doc, bazel, "command_found",
+                                report->bazel_found);
+        if (report->repo_resolved) {
+            yyjson_mut_obj_add_str(doc, bazel, "repo_root",
+                                   report->repo_root);
+        } else {
+            yyjson_mut_obj_add_val(doc, bazel, "repo_root",
+                                   yyjson_mut_null(doc));
+        }
+        yyjson_mut_obj_add_val(doc, root, "bazel", bazel);
+    }
+    if (stack != NULL) {
+        yyjson_mut_val *node = yyjson_mut_obj(doc);
+
+        yyjson_mut_obj_add_str(doc, node, "name", stack->stack_name);
+        yyjson_mut_obj_add_str(doc, node, "status",
+                               libaws_cfn_stack_status_string(stack->status));
+        yyjson_mut_obj_add_val(doc, root, "stack", node);
+    } else {
+        yyjson_mut_obj_add_val(doc, root, "stack", yyjson_mut_null(doc));
+    }
+    if (dist_id != NULL && dist_id[0] != '\0') {
+        yyjson_mut_obj_add_str(doc, root, "distribution_id", dist_id);
+    } else {
+        yyjson_mut_obj_add_val(doc, root, "distribution_id",
+                               yyjson_mut_null(doc));
+    }
+    if (dist_domain != NULL && dist_domain[0] != '\0') {
+        yyjson_mut_obj_add_str(doc, root, "distribution_domain_name",
+                               dist_domain);
+    } else {
+        yyjson_mut_obj_add_val(doc, root, "distribution_domain_name",
+                               yyjson_mut_null(doc));
+    }
+    {
+        yyjson_mut_val *arr = yyjson_mut_arr(doc);
+        const char *cursor = rt->cfg.domain_names;
+
+        while (cursor != NULL && *cursor != '\0') {
+            const char *comma = strchr(cursor, ',');
+            const char *end = comma != NULL ? comma : cursor + strlen(cursor);
+
+            while (cursor < end && (*cursor == ' ' || *cursor == '\t')) {
+                cursor++;
+            }
+            while (end > cursor &&
+                   (end[-1] == ' ' || end[-1] == '\t')) {
+                end--;
+            }
+            if (end > cursor) {
+                char item[INST_DOMAIN_NAMES_MAX];
+                size_t len = (size_t)(end - cursor);
+
+                if (len >= sizeof item) {
+                    len = sizeof item - 1;
+                }
+                memcpy(item, cursor, len);
+                item[len] = '\0';
+                yyjson_mut_arr_add_strcpy(doc, arr, item);
+            }
+            if (comma == NULL) {
+                break;
+            }
+            cursor = comma + 1;
+        }
+        yyjson_mut_obj_add_val(doc, root, "aliases", arr);
+    }
+    yyjson_mut_obj_add_str(doc, root, "site_url", url);
+    {
+        yyjson_mut_val *arr = yyjson_mut_arr(doc);
+
+        for (size_t i = 0; i < report->warning_count; i++) {
+            yyjson_mut_arr_add_str(doc, arr, report->warnings[i]);
+        }
+        yyjson_mut_obj_add_val(doc, root, "warnings", arr);
+    }
+    (void)cli_json_write(rt->out, doc);
+    yyjson_mut_doc_free(doc);
 }
 
 static void json_report(instance_runtime *rt, const libaws_cfn_stack *stack,
@@ -1319,7 +1563,9 @@ int status_execute(instance_runtime *rt, const status_options *opts) {
     if (rc != CLI_EXIT_OK) {
         return rc;
     }
-    load_bindings(rt, &report);
+    if (!runtime_is_site(rt)) {
+        load_bindings(rt, &report);
+    }
 
     /* Infra stack (absent is not an error). */
     if (rt->svc.libaws_cfn_describe_stacks == NULL) {
@@ -1341,6 +1587,16 @@ int status_execute(instance_runtime *rt, const status_options *opts) {
         if (stacks.count > 0) {
             stack = &stacks.items[0];
         }
+    }
+
+    if (runtime_is_site(rt)) {
+        if (rt->json) {
+            site_json_report(rt, stack, &report);
+        } else {
+            site_text_report(rt, stack, &report);
+        }
+        libaws_cfn_stack_list_free(&stacks);
+        return CLI_EXIT_OK;
     }
 
     rc = ami_preflight(rt, stack, &report);

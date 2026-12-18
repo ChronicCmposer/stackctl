@@ -1912,6 +1912,12 @@ int cli_cmd_launch(cli_ctx *ctx) {
     if (ctx == NULL) {
         return CLI_EXIT_USAGE;
     }
+    rc = cli_reject_verb_for_site(
+        cli_ctx_config(ctx), "launch",
+        "site projects have no EC2 instance; use `deploy` to publish the site");
+    if (rc != CLI_EXIT_OK) {
+        return rc;
+    }
     rc = cli_ctx_parse_args(ctx, launch_option_specs, launch_option_count,
                             &args);
     if (rc != 0) {

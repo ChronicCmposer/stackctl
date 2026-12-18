@@ -1,0 +1,146 @@
+# Introduced in stackctl v0.4.0 -- canonical static-site infra stack; re-copy on upgrade.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: stackctl regional static-site infra stack - private site and video buckets, origin access control, bucket policy and CloudFront distribution.
+Parameters:
+  ProjectName:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9]+$"
+    Description: Project identifier - hyphen-free and equal to the stack name prefix.
+  CertificateArn:
+    Type: String
+    Description: ACM certificate ARN (us-east-1) covering every DOMAIN_NAMES entry.
+  DomainNames:
+    Type: CommaDelimitedList
+    Description: Custom domain names served by the distribution; the first entry also names the live bucket and <first>-video names the staging bucket.
+  ReleaseTag:
+    Type: String
+    Default: ""
+    Description: Release tag recorded as resource metadata. Empty during the first-deploy CREATE bootstrap.
+  ReleaseManifestSha256:
+    Type: String
+    Default: ""
+    AllowedPattern: "^([a-f0-9]{64})?$"
+    Description: SHA-256 of the release manifest recorded as resource metadata. Empty during the first-deploy CREATE bootstrap.
+Resources:
+  # Bucket names are derived from the first DOMAIN_NAMES entry: <domain> is the
+  # live bucket and <domain>-video is the video staging bucket (matching the
+  # names stackctl provision passes to the operator stack).
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Metadata:
+      stackctl:release-tag: !Ref ReleaseTag
+      stackctl:release-sha: !Ref ReleaseManifestSha256
+    Properties:
+      BucketName: !Select [0, !Ref DomainNames]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Suspended
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Name
+          Value: !Select [0, !Ref DomainNames]
+  VideoBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Metadata:
+      stackctl:release-tag: !Ref ReleaseTag
+      stackctl:release-sha: !Ref ReleaseManifestSha256
+    Properties:
+      BucketName: !Join ["-", [!Select [0, !Ref DomainNames], "video"]]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Suspended
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Name
+          Value: !Join ["-", [!Select [0, !Ref DomainNames], "video"]]
+  SiteOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${ProjectName}-site-oac
+        Description: Origin access control for the static-site bucket.
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub arn:aws:s3:::${SiteBucket}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}
+  SiteDistribution:
+    Type: AWS::CloudFront::Distribution
+    Metadata:
+      stackctl:release-tag: !Ref ReleaseTag
+      stackctl:release-sha: !Ref ReleaseManifestSha256
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub ${ProjectName} static site distribution
+        Aliases: !Ref DomainNames
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: site-origin
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: site-origin
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          MinimumProtocolVersion: TLSv1.2_2021
+          SslSupportMethod: sni-only
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+Outputs:
+  DistributionId:
+    Value: !Ref SiteDistribution
+  DistributionDomainName:
+    Value: !GetAtt SiteDistribution.DomainName
+  SiteBucketName:
+    Value: !Ref SiteBucket
+  VideoBucketName:
+    Value: !Ref VideoBucket

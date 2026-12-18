@@ -1,0 +1,51 @@
+# EXPECTED: FAIL - missing required OperatorUserName output.
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  ProjectName:
+    Type: String
+  SiteBucketName:
+    Type: String
+  VideoBucketName:
+    Type: String
+Resources:
+  SiteOperatorUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Ref ProjectName
+      ManagedPolicyArns:
+        - !Ref SiteOperatorPolicy
+  SiteOperatorPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:ListBucket
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource:
+              - !Sub arn:aws:s3:::${SiteBucketName}
+              - !Sub arn:aws:s3:::${SiteBucketName}/*
+              - !Sub arn:aws:s3:::${VideoBucketName}
+              - !Sub arn:aws:s3:::${VideoBucketName}/*
+          - Effect: Allow
+            Action:
+              - cloudfront:CreateInvalidation
+              - cloudfront:GetInvalidation
+              - cloudfront:GetDistribution
+            Resource: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/*
+          - Effect: Allow
+            Action:
+              - cloudformation:GetTemplateSummary
+              - cloudformation:CreateChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:DeleteChangeSet
+              - cloudformation:DeleteStack
+            Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/*
+Outputs:
+  OtherOutput:
+    Value: !Ref SiteOperatorUser

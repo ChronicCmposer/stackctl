@@ -26,6 +26,29 @@
 extern "C" {
 #endif
 
+/*
+ * Environment contract passed to the project-owned site deploy plugin. The
+ * plugin owns archives, S3 layout and topology; stackctl supplies only the
+ * release identity, config context, built release paths and stack outputs.
+ */
+typedef struct deploy_plugin_invocation {
+    const char *repo_root;
+    const char *bazel_command;
+    const char *release_config;
+    const char *plugin_label;
+    const char *tag;
+    const char *commit;
+    const char *region;
+    const char *project;
+    const char *config_dir;
+    const char *release_files; /* newline-separated absolute paths */
+    const char *distribution_id;
+    const char *distribution_domain;
+    const char *site_bucket;
+    const char *video_bucket;
+    int dry_run;
+} deploy_plugin_invocation;
+
 typedef struct deploy_ops {
     /*
      * Local tool/repository preflight: resolve git when `require_git`, resolve
@@ -122,6 +145,13 @@ typedef struct deploy_ops {
     /* Optional: read a fully resolved template path (canonical or override).
      * When set, deploy runs the §6.3 structural checker before any AWS call. */
     int (*read_template_path)(void *ud, const char *path, char **body_out);
+    /* Site-kind hooks. resolve_release_files returns the built RELEASE_TARGETS
+     * output paths, newline-separated. run_deploy_plugin invokes the project
+     * owned DEPLOY_PLUGIN once. Both are required for PROJECT_KIND=site. */
+    int (*resolve_release_files)(void *ud, const char *repo_root,
+                                 const char *targets, char **paths_out);
+    int (*run_deploy_plugin)(void *ud,
+                             const deploy_plugin_invocation *invocation);
 } deploy_ops;
 
 typedef struct deploy_env {
@@ -317,6 +347,15 @@ int deploy_prod_preflight_publish_for_test(const char *repo_root,
 int deploy_prod_publish_paths_for_test(libaws_s3_client *client, const char *bucket,
                                        const char *tag, const char *paths,
                                        FILE *err, char *sha_out, size_t cap);
+
+/* Test-only: run the production site plugin runner (BAZEL_COMMAND run ...)
+ * against a real checkout root and fake bazel executable. */
+int deploy_prod_plugin_for_test(const deploy_plugin_invocation *invocation);
+
+/* Test-only: compute the site release manifest sha256 from built release
+ * output paths (newline-separated). */
+int deploy_site_manifest_sha_for_test(const char *paths, char *sha_out,
+                                      size_t cap);
 
 #ifdef __cplusplus
 }

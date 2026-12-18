@@ -455,6 +455,12 @@ int cli_cmd_terminate(cli_ctx *ctx) {
     if (ctx == NULL) {
         return CLI_EXIT_USAGE;
     }
+    rc = cli_reject_verb_for_site(
+        cli_ctx_config(ctx), "terminate",
+        "site projects have no EC2 instance to terminate");
+    if (rc != CLI_EXIT_OK) {
+        return rc;
+    }
     rc = cli_ctx_parse_args(ctx, terminate_option_specs, terminate_option_count,
                             &args);
     if (rc != 0) {

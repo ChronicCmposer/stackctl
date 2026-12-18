@@ -230,6 +230,12 @@ int cli_cmd_logs(cli_ctx *ctx) {
     if (ctx == NULL) {
         return CLI_EXIT_USAGE;
     }
+    rc = cli_reject_verb_for_site(
+        cli_ctx_config(ctx), "logs",
+        "site projects have no EC2 instance to collect logs from");
+    if (rc != CLI_EXIT_OK) {
+        return rc;
+    }
     rc = cli_ctx_parse_args(ctx, logs_option_specs, logs_option_count, &args);
     if (rc != 0) {
         return cli_fail(ctx, CLI_EXIT_USAGE, "invalid logs arguments");
